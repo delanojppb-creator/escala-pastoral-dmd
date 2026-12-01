@@ -292,6 +292,7 @@
         canManageRoles: true,
         canGenerateSchedules: true,
         canEditSlots: true,
+        canConfirmAttendance: true,
         canPublishSchedules: true,
         canDeleteSchedules: false,
         canResolveSwaps: true,
@@ -401,6 +402,7 @@
         if (parsed && Array.isArray(parsed.parishes) && Array.isArray(parsed.acolytes)) {
           if (!Array.isArray(parsed.users) || parsed.users.length === 0) parsed.users = defaultUsers(parsed.parishes);
           if (!parsed.permissions || !parsed.permissions.coordinator) parsed.permissions = defaultPermissions();
+          else parsed.permissions.coordinator = { ...defaultPermissions().coordinator, ...parsed.permissions.coordinator };
           if (!parsed.security) parsed.security = { requireAdminPin: false, adminPin: '2026' };
           if (!Array.isArray(parsed.commemorativeDates)) parsed.commemorativeDates = [];
           return parsed;
@@ -517,7 +519,7 @@
         DELETE_SCHEDULE: perms.canDeleteSchedules,
         RESOLVE_SWAP: perms.canResolveSwaps,
         CREATE_SWAP: true,
-        CONFIRM_ATTENDANCE: true,
+        CONFIRM_ATTENDANCE: perms.canConfirmAttendance !== false,
         SEND_NOTIFICATION: perms.canSendNotifications,
         EXPORT_BACKUP: perms.canExportBackup,
         IMPORT_BACKUP: false,
@@ -2158,16 +2160,29 @@
           body.acolyte_id === slot.acolyte_id &&
           Number(body.role_id || slot.role_id) === slot.role_id;
 
-        if (isAttendanceOnly && session.profile === 'COROINHA') {
+        if (isAttendanceOnly && body.attendance_status === 'CONFIRMADO') {
+          if (!slot.acolyte_id) {
+            return jsonResp({ error: 'Não é possível confirmar presença em uma vaga em aberto.' }, 400);
+          }
           const perm = checkPermission(db, session, 'CONFIRM_ATTENDANCE', { acolyte_id: slot.acolyte_id });
           if (!perm.ok) return jsonResp({ error: perm.error }, 403);
-          if (body.attendance_status !== 'CONFIRMADO') {
-            return jsonResp({ error: 'Coroinhas podem apenas confirmar presença. Para ausências, utilize "Solicitar Troca".' }, 403);
+          const prevStatus = slot.attendance_status || 'PENDENTE';
+          if (prevStatus !== 'PENDENTE' && prevStatus !== 'CONFIRMADO') {
+            return jsonResp({ error: `Somente vagas com status PENDENTE podem ser confirmadas (status atual: ${prevStatus}).` }, 400);
           }
           slot.attendance_status = 'CONFIRMADO';
-          addAudit(db, actorName, actorProfile, 'CONFIRMACAO_PRESENCA', `${slot.acolyte_name} confirmou presença em "${slot.celebration_title}" (${slot.date} às ${slot.time}).`);
+          slot.confirmed_by = actorName;
+          slot.confirmed_by_profile = actorProfile;
+          slot.confirmed_at = nowTimestamp();
+          const brDate = String(slot.date || '').split('-').reverse().join('/');
+          const detail = `Presença de ${slot.acolyte_name} confirmada por ${actorName} (${actorProfile}) em "${slot.celebration_title}" (${brDate} às ${slot.time}). Status: ${prevStatus} → CONFIRMADO.`;
+          addAudit(db, actorName, actorProfile, 'CONFIRMACAO_PRESENCA', detail);
           saveDB(db);
-          return jsonResp({ ok: true, slot });
+          return jsonResp({ ok: true, slot, message: `Presença de ${slot.acolyte_name} confirmada (PENDENTE → CONFIRMADO)!` });
+        }
+
+        if (isAttendanceOnly && session.profile === 'COROINHA') {
+          return jsonResp({ error: 'Coroinhas podem apenas confirmar a própria presença (PENDENTE → CONFIRMADO). Para ausências, utilize "Solicitar Troca".' }, 403);
         }
 
         const perm = checkPermission(db, session, 'EDIT_SLOTS');
@@ -2790,7 +2805,7 @@ Error generating stack: `+a.message+`
   function MonthlyCalendarView({
     year, month, activeSchedule, plannedOccurrences, liturgicalDates, activeConflicts, celebrations,
     selectedDateFilter, onSelectDate, onJumpToSchedule, enableDayModal, canDeleteCelebrations,
-    onDeleteCelebration, userProfile, selectedAcolyteId
+    onDeleteCelebration, canConfirmOthers, onConfirmPresence, userProfile, selectedAcolyteId
   }) {
     const totalDays = ENG.daysInMonth(year, month);
     const firstDow = ENG.getDayOfWeekUTC(year, month, 1);
@@ -3125,12 +3140,28 @@ Error generating stack: `+a.message+`
             !activeEvent.planned && activeEvent.slots && activeEvent.slots.length > 0 && h('div', { className: 'space-y-1.5 pt-1' },
               h('div', { className: 'text-[11px] font-bold uppercase text-slate-500' }, 'Equipe Escalada nesta Celebração:'),
               h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-1.5' },
-                activeEvent.slots.map(sl =>
-                  h('div', { key: sl.id, className: 'bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs flex items-center justify-between gap-2' },
-                    h('span', { className: 'font-semibold text-slate-600 truncate' }, sl.role_name),
-                    h('span', { className: `font-bold truncate ${sl.acolyte_id ? 'text-slate-900' : 'text-rose-600'}` }, sl.acolyte_name || '⚠ Aberta')
-                  )
-                )
+                activeEvent.slots.map(sl => {
+                  const isMineSlot = userProfile === 'COROINHA' && sl.acolyte_id === selectedAcolyteId;
+                  const canConfirmThis = !!onConfirmPresence && !!sl.acolyte_id && sl.attendance_status === 'PENDENTE' && (canConfirmOthers || isMineSlot);
+                  return h('div', { key: sl.id, className: 'bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs flex items-center justify-between gap-2' },
+                    h('div', { className: 'min-w-0' },
+                      h('div', { className: 'text-[10px] font-semibold text-slate-500 truncate' }, sl.role_name),
+                      h('div', { className: `font-bold truncate ${sl.acolyte_id ? 'text-slate-900' : 'text-rose-600'}` }, sl.acolyte_name || '⚠ Aberta')
+                    ),
+                    sl.acolyte_id && h('div', { className: 'flex items-center gap-1 shrink-0' },
+                      h('span', {
+                        className: `px-1.5 py-0.5 rounded text-[10px] font-bold ${sl.attendance_status === 'CONFIRMADO' ? 'bg-emerald-100 text-emerald-800' : sl.attendance_status === 'REALIZADO' ? 'bg-blue-100 text-blue-800' : sl.attendance_status === 'FALTA' ? 'bg-rose-100 text-rose-800' : 'bg-slate-100 text-slate-600'}`,
+                        title: sl.confirmed_by ? `Confirmado por ${sl.confirmed_by} (${sl.confirmed_by_profile})` : sl.attendance_status
+                      }, sl.attendance_status),
+                      canConfirmThis && h('button', {
+                        type: 'button',
+                        onClick: () => onConfirmPresence(sl),
+                        className: 'px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold transition',
+                        title: 'Confirmar presença (PENDENTE → CONFIRMADO)'
+                      }, '✓ Confirmar')
+                    )
+                  );
+                })
               )
             ),
 
@@ -4733,6 +4764,7 @@ Error generating stack: `+a.message+`
   }) {
     const canGenerate = hasPerm(userProfile, permissions, 'canGenerateSchedules');
     const canEditSlots = hasPerm(userProfile, permissions, 'canEditSlots');
+    const canConfirmAttendance = hasPerm(userProfile, permissions, 'canConfirmAttendance');
     const canPublish = hasPerm(userProfile, permissions, 'canPublishSchedules');
     const canDeleteSchedule = hasPerm(userProfile, permissions, 'canDeleteSchedules');
     const isCoroinha = userProfile === 'COROINHA';
@@ -4931,12 +4963,12 @@ Error generating stack: `+a.message+`
 
     const updateAttendance = async (slot, nextStatus) => {
       try {
-        await apiRequest(`/api/schedule-slots/${slot.id}`, {
+        const res = await apiRequest(`/api/schedule-slots/${slot.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ acolyte_id: slot.acolyte_id, role_id: slot.role_id, attendance_status: nextStatus })
         });
-        showToast('success', `Status atualizado para ${nextStatus}!`);
+        showToast('success', (res && res.message) || `Status atualizado para ${nextStatus}!`);
         await onRefresh();
       } catch (err) {
         showToast('error', err.message);
@@ -5432,10 +5464,13 @@ Error generating stack: `+a.message+`
                         occ.slots.map(sl => {
                           const meta = sl.acolyte_classification ? CLASS_META[sl.acolyte_classification] : null;
                           const isMine = isCoroinha && sl.acolyte_id === selectedAcolyteId;
+                          const canConfirmThisSlot = !!sl.acolyte_id && sl.attendance_status === 'PENDENTE' && (
+                            userProfile === 'ADMINISTRADOR' ||
+                            (userProfile === 'COORDENADOR' && canConfirmAttendance) ||
+                            isMine
+                          );
                           const slotConflict = conflictBySlotId.get(sl.id);
-                          const effectiveStatus = (sl.attendance_status === 'PENDENTE' && sl.acolyte_id && isSlotPast(sl.date, sl.time))
-                            ? 'REALIZADO'
-                            : sl.attendance_status;
+                          const displayStatus = sl.attendance_status || 'PENDENTE';
 
                           return h('div', {
                             key: sl.id,
@@ -5462,18 +5497,20 @@ Error generating stack: `+a.message+`
                             h('div', { className: 'flex items-center gap-1.5 flex-wrap self-end sm:self-center shrink-0' },
                               sl.acolyte_id && h('span', {
                                 className: `px-2 py-0.5 rounded text-[10px] font-bold ${
-                                  effectiveStatus === 'CONFIRMADO' ? 'bg-emerald-100 text-emerald-800' :
-                                  effectiveStatus === 'REALIZADO' ? 'bg-blue-100 text-blue-800' :
-                                  effectiveStatus === 'FALTA' ? 'bg-rose-100 text-rose-800' :
-                                  effectiveStatus === 'SUBSTITUIDO' ? 'bg-purple-100 text-purple-800' :
+                                  displayStatus === 'CONFIRMADO' ? 'bg-emerald-100 text-emerald-800' :
+                                  displayStatus === 'REALIZADO' ? 'bg-blue-100 text-blue-800' :
+                                  displayStatus === 'FALTA' ? 'bg-rose-100 text-rose-800' :
+                                  displayStatus === 'SUBSTITUIDO' ? 'bg-purple-100 text-purple-800' :
                                   'bg-slate-100 text-slate-600'
-                                }`
-                              }, effectiveStatus),
+                                }`,
+                                title: sl.confirmed_by ? `Confirmado por ${sl.confirmed_by} (${sl.confirmed_by_profile}) em ${sl.confirmed_at || ''}` : displayStatus
+                              }, displayStatus),
+                              canConfirmThisSlot && h('button', {
+                                onClick: () => updateAttendance(sl, 'CONFIRMADO'),
+                                className: 'px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold',
+                                title: 'Confirmar presença (PENDENTE → CONFIRMADO)'
+                              }, '✓ Confirmar'),
                               sl.acolyte_id && (!isCoroinha || isMine) && h(F, null,
-                                sl.attendance_status !== 'CONFIRMADO' && sl.attendance_status !== 'REALIZADO' && h('button', {
-                                  onClick: () => updateAttendance(sl, 'CONFIRMADO'),
-                                  className: 'px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold'
-                                }, '✓ Confirmar'),
                                 canEditSlots && sl.attendance_status !== 'REALIZADO' && h('button', {
                                   onClick: () => updateAttendance(sl, 'REALIZADO'),
                                   className: 'px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-[11px] font-bold',
@@ -6162,7 +6199,7 @@ Error generating stack: `+a.message+`
                   h('span', { className: 'text-[11px] text-slate-400' }, al.created_at)
                 ),
                 h('p', { className: 'text-slate-600 mt-0.5' },
-                  h('span', { className: `font-mono text-[10px] px-1.5 py-0.5 rounded mr-1.5 ${String(al.action).includes('EXCLUSAO') ? 'bg-rose-100 text-rose-800 font-bold' : 'bg-slate-100 text-slate-700'}` }, al.action),
+                  h('span', { className: `font-mono text-[10px] px-1.5 py-0.5 rounded mr-1.5 ${String(al.action).includes('EXCLUSAO') ? 'bg-rose-100 text-rose-800 font-bold' : al.action === 'CONFIRMACAO_PRESENCA' ? 'bg-emerald-100 text-emerald-800 font-bold' : 'bg-slate-100 text-slate-700'}` }, al.action),
                   al.details
                 )
               )
@@ -6208,6 +6245,7 @@ Error generating stack: `+a.message+`
       ['canManageRoles', 'Gerenciar funções litúrgicas'],
       ['canGenerateSchedules', 'Gerar escalas automáticas e abrir/fechar coleta'],
       ['canEditSlots', 'Editar vagas manualmente e regenerar missas'],
+      ['canConfirmAttendance', 'Confirmar presença de qualquer coroinha nas escalas'],
       ['canPublishSchedules', 'Aprovar e publicar escalas mensais'],
       ['canDeleteSchedules', 'Excluir escalas mensais completas'],
       ['canResolveSwaps', 'Aprovar ou recusar solicitações de troca'],
@@ -6483,7 +6521,7 @@ Error generating stack: `+a.message+`
         sections: [
           { heading: 'Gerar Escala para Qualquer Mês ou Vários Meses Futuros (Coordenação/Admin)', body: 'Não há limitação ao mês atual ou ao mês seguinte: você pode criar escalas com quantos meses de antecedência desejar (inclusive para anos futuros). 1) Abra "Etapas 3 e 4". 2) Selecione livremente o "Mês Inicial da Escala" e o "Ano" (ou use a barra superior do calendário). 3) Em "Período de Geração (Meses Futuros)", escolha se deseja gerar somente o mês selecionado (1 mês) ou planejar vários meses consecutivos de uma só vez (2 meses, 3 meses/Trimestre, 6 meses/Semestre ou 12 meses/Ano completo). 4) Ajuste o limite mensal por coroinha e as paróquias incluídas e clique em "GERAR ESCALA". O motor calculará todas as datas reais de cada mês e distribuirá as equipes conforme as 8 regras rígidas e 7 critérios de equilíbrio. Utilize a barra "Escalas criadas" logo abaixo do painel para alternar rapidamente entre os meses já gerados.' },
           { heading: 'Editar Vagas e Resolver Conflitos', body: 'Clique em "Editar" em qualquer vaga para abrir o Assistente Manual: troque a função, veja os candidatos ordenados por pontuação, verifique o motivo de bloqueio dos inelegíveis, selecione um substituto, deixe a vaga aberta ou exclua a vaga. Use o botão "Regenerar" no cabeçalho de uma missa para recalcular apenas aquela celebração ou "+" para incluir uma vaga extra.' },
-          { heading: 'Confirmar Presença e Solicitar Trocas (Todos os Perfis)', body: 'O Coroinha pode filtrar "Minhas Escalas", clicar em "✓ Confirmar" nas suas celebrações ou clicar em "Troca" para informar um imprevisto e sugerir um colega. A coordenação aprova ou recusa a troca na Etapa 5 (aba Trocas & Histórico), atualizando a escala automaticamente.' },
+          { heading: 'Confirmar Presença e Solicitar Trocas (Regras por Perfil)', body: 'A confirmação de presença altera o status da vaga de PENDENTE para CONFIRMADO e grava automaticamente no histórico de auditoria quem realizou a confirmação:\n• Administrador: pode confirmar a presença de qualquer coroinha em qualquer escala.\n• Coordenador: pode confirmar a presença de qualquer coroinha nas escalas, respeitando a permissão "Confirmar presença de qualquer coroinha nas escalas" configurada pelo Administrador.\n• Coroinha / Acólito: pode confirmar exclusivamente a própria presença nas suas escalas (pela Visão Geral, Calendário Pastoral ou Etapa 3/4) e solicitar troca caso tenha algum imprevisto.' },
           { heading: 'Publicar ou Excluir a Escala do Mês', body: 'Após revisar, clique em "✓ Aprovar e Publicar" para oficializar a escala e notificar a equipe. Para refazer do zero ou remover a escala de um mês específico, utilize o botão "Excluir Escala" (disponível para Administrador ou Coordenador autorizado).' }
         ]
       },
@@ -6786,6 +6824,20 @@ Error generating stack: `+a.message+`
         const qs = onlyDate ? `?date=${encodeURIComponent(onlyDate)}` : '';
         const res = await apiRequest(`/api/celebrations/${celebrationId}${qs}`, { method: 'DELETE' });
         showToast('success', res.message || 'Celebração excluída e calendário atualizado!');
+        await loadData(selectedMonth, selectedYear);
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    };
+
+    const confirmSlotPresence = async (slot) => {
+      try {
+        const res = await apiRequest(`/api/schedule-slots/${slot.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acolyte_id: slot.acolyte_id, role_id: slot.role_id, attendance_status: 'CONFIRMADO' })
+        });
+        showToast('success', (res && res.message) || 'Presença confirmada (PENDENTE → CONFIRMADO)!');
         await loadData(selectedMonth, selectedYear);
       } catch (err) {
         showToast('error', err.message);
@@ -7107,7 +7159,14 @@ Error generating stack: `+a.message+`
                               h('div', { className: 'font-bold text-slate-900' }, `${sl.celebration_title} — ${sl.community_name}`),
                               h('div', { className: 'text-slate-500' }, `Função: ${sl.role_name}`)
                             ),
-                            h('span', { className: `px-2 py-0.5 rounded font-bold text-[10px] ${sl.attendance_status === 'CONFIRMADO' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}` }, sl.attendance_status)
+                            h('div', { className: 'flex items-center gap-1.5 shrink-0' },
+                              h('span', { className: `px-2 py-0.5 rounded font-bold text-[10px] ${sl.attendance_status === 'CONFIRMADO' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}` }, sl.attendance_status),
+                              sl.attendance_status === 'PENDENTE' && h('button', {
+                                type: 'button',
+                                onClick: () => confirmSlotPresence(sl),
+                                className: 'px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold transition'
+                              }, '✓ Confirmar')
+                            )
                           )
                         )
                       )
@@ -7119,6 +7178,8 @@ Error generating stack: `+a.message+`
                   enableDayModal: true,
                   canDeleteCelebrations: hasPerm(userProfile, permissions, 'canDeleteCelebrations'),
                   onDeleteCelebration: deleteCelebrationFromCalendar,
+                  canConfirmOthers: userProfile === 'ADMINISTRADOR' || (userProfile === 'COORDENADOR' && hasPerm(userProfile, permissions, 'canConfirmAttendance')),
+                  onConfirmPresence: confirmSlotPresence,
                   onJumpToSchedule: (iso) => { setJumpDateFilter(iso); setActiveTab('STAGE3_4'); },
                   userProfile, selectedAcolyteId
                 }),
