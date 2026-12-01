@@ -94,6 +94,7 @@
 }
 @media(min-width:768px){
   .md\:col-span-3{grid-column:span 3 / span 3}
+  .md\:col-span-4{grid-column:span 4 / span 4}
   .md\:col-span-9{grid-column:span 9 / span 9}
   .md\:inline-flex{display:inline-flex}
   .md\:w-72{width:18rem}
@@ -1945,20 +1946,40 @@
     if (path === '/api/schedules/generate' && method === 'POST') {
       const perm = checkPermission(db, session, 'GENERATE_SCHEDULE');
       if (!perm.ok) return jsonResp({ error: perm.error }, 403);
-      const month = Math.min(12, Math.max(1, Number(body.month)));
-      const year = Math.min(2100, Math.max(2000, Number(body.year)));
+      const startMonth = Math.min(12, Math.max(1, Number(body.month)));
+      const startYear = Math.min(2100, Math.max(2000, Number(body.year)));
+      const monthsCount = Math.min(12, Math.max(1, Number(body.monthsCount) || 1));
       if (db.parishes.length === 0) return jsonResp({ error: 'Cadastre ao menos uma paróquia antes de gerar a escala.' }, 400);
       if (db.celebrations.length === 0) return jsonResp({ error: 'Cadastre ao menos uma celebração antes de gerar a escala.' }, 400);
-      const sched = generateScheduleForMonth(db, {
-        month,
-        year,
-        parishIds: body.parishIds,
-        maxMonthlyLimit: Number(body.maxMonthlyLimit) || 8,
-        actorName,
-        actorProfile
-      });
+
+      const generated = [];
+      let curMonth = startMonth;
+      let curYear = startYear;
+      for (let i = 0; i < monthsCount; i++) {
+        const sched = generateScheduleForMonth(db, {
+          month: curMonth,
+          year: curYear,
+          parishIds: body.parishIds,
+          maxMonthlyLimit: Number(body.maxMonthlyLimit) || 8,
+          actorName,
+          actorProfile
+        });
+        generated.push(sched);
+        curMonth += 1;
+        if (curMonth > 12) {
+          curMonth = 1;
+          curYear += 1;
+        }
+        if (curYear > 2100) break;
+      }
       saveDB(db);
-      return jsonResp({ ok: true, schedule: sched });
+      return jsonResp({
+        ok: true,
+        schedule: generated[0],
+        generatedSchedules: generated.map(s => ({
+          id: s.id, month: s.month, year: s.year, title: s.title, balance_score: s.balance_score
+        }))
+      });
     }
 
     if ((m = path.match(/^\/api\/schedules\/(\d+)$/))) {
@@ -4706,7 +4727,7 @@ Error generating stack: `+a.message+`
   // STAGE 3 & 4 — SMART ENGINE, CALENDAR VIEW, CONFLICTS & MANUAL REVIEW
   // =========================================================================
   function Stage34Schedule({
-    parishes, celebrations, roles, acolytes, activeSchedule, activeConflicts, plannedOccurrences, liturgicalDates,
+    parishes, celebrations, roles, acolytes, schedules, activeSchedule, activeConflicts, plannedOccurrences, liturgicalDates,
     selectedMonth, selectedYear, userProfile, permissions, selectedAcolyteId, initialDateFilter,
     onChangeMonthYear, onRefresh, onGoToNextStage, showToast
   }) {
@@ -4718,8 +4739,21 @@ Error generating stack: `+a.message+`
 
     const [selectedParishIds, setSelectedParishIds] = R.useState(() => parishes.map(p => p.id));
     const [maxLimit, setMaxLimit] = R.useState((activeSchedule && activeSchedule.max_monthly_limit) || 8);
+    const [monthsCount, setMonthsCount] = R.useState(1);
     const [generating, setGenerating] = R.useState(false);
     const [viewMode, setViewMode] = R.useState('CARDS'); // 'CARDS' | 'CALENDAR'
+
+    const yearOptions = R.useMemo(() => {
+      const start = Math.min(2024, selectedYear - 2);
+      const end = Math.max(2035, selectedYear + 8);
+      const arr = [];
+      for (let y = start; y <= end; y++) arr.push(y);
+      return arr;
+    }, [selectedYear]);
+
+    const sortedSchedules = R.useMemo(() => {
+      return [...(schedules || [])].sort((a, b) => (a.year - b.year) || (a.month - b.month));
+    }, [schedules]);
 
     // Filters
     const [parishFilter, setParishFilter] = R.useState('ALL');
@@ -4756,12 +4790,24 @@ Error generating stack: `+a.message+`
     const handleGenerate = async () => {
       setGenerating(true);
       try {
-        await apiRequest('/api/schedules/generate', {
+        const res = await apiRequest('/api/schedules/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ month: selectedMonth, year: selectedYear, parishIds: selectedParishIds, maxMonthlyLimit: maxLimit })
+          body: JSON.stringify({
+            month: selectedMonth,
+            year: selectedYear,
+            monthsCount,
+            parishIds: selectedParishIds,
+            maxMonthlyLimit: maxLimit
+          })
         });
-        showToast('success', `Escala de ${MONTHS[selectedMonth - 1]}/${selectedYear} gerada com sucesso!`);
+        const list = (res && res.generatedSchedules) || [];
+        if (list.length > 1) {
+          const labels = list.map(s => `${MONTHS[s.month - 1].slice(0, 3)}/${s.year}`).join(', ');
+          showToast('success', `${list.length} escalas geradas com sucesso: ${labels}!`);
+        } else {
+          showToast('success', `Escala de ${MONTHS[selectedMonth - 1]}/${selectedYear} gerada com sucesso!`);
+        }
         await onRefresh();
       } catch (err) {
         showToast('error', err.message);
@@ -5029,7 +5075,13 @@ Error generating stack: `+a.message+`
             canGenerate && h('button', {
               onClick: handleGenerate, disabled: generating,
               className: 'px-5 py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 text-slate-950 font-extrabold text-sm shadow-lg flex items-center gap-2 transition active:scale-95'
-            }, h(Zd, { className: `w-4 h-4 ${generating ? 'animate-spin' : ''}` }), generating ? 'Gerando...' : `GERAR ESCALA (${MONTHS[selectedMonth - 1].slice(0, 3)}/${selectedYear})`),
+            }, h(Zd, { className: `w-4 h-4 ${generating ? 'animate-spin' : ''}` }),
+              generating
+                ? 'Gerando...'
+                : monthsCount > 1
+                  ? `GERAR ${monthsCount} ESCALAS (${MONTHS[selectedMonth - 1].slice(0, 3)}/${selectedYear}+)`
+                  : `GERAR ESCALA (${MONTHS[selectedMonth - 1].slice(0, 3)}/${selectedYear})`
+            ),
             activeSchedule && canDeleteSchedule && h('button', {
               onClick: handleDeleteSchedule,
               className: 'px-3.5 py-3 rounded-2xl bg-rose-600/90 hover:bg-rose-600 text-white font-bold text-xs flex items-center gap-1.5 shadow transition',
@@ -5041,16 +5093,51 @@ Error generating stack: `+a.message+`
             }, 'Relatórios & WhatsApp →')
           )
         ),
-        canGenerate && h('div', { className: 'mt-5 pt-4 border-t border-white/15 grid grid-cols-1 md:grid-cols-12 gap-4 items-end' },
-          h('div', { className: 'md:col-span-3' },
-            h('label', { className: 'block text-xs font-bold uppercase text-indigo-200 mb-1' }, 'Limite Mensal / Coroinha'),
-            h('input', {
-              type: 'number', min: 1, max: 20, value: maxLimit,
-              onChange: e => setMaxLimit(Number(e.target.value)),
-              className: 'w-full px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-white text-sm font-bold'
-            })
+        canGenerate && h('div', { className: 'mt-5 pt-4 border-t border-white/15 space-y-4' },
+          h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-3 items-end' },
+            h('div', { className: 'md:col-span-3' },
+              h('label', { className: 'block text-xs font-bold uppercase text-indigo-200 mb-1' }, 'Mês Inicial da Escala'),
+              h('select', {
+                value: selectedMonth,
+                onChange: e => onChangeMonthYear(Number(e.target.value), selectedYear),
+                'aria-label': 'Mês Inicial da Escala',
+                className: 'w-full px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-white text-sm font-bold focus:outline-none'
+              }, MONTHS.map((mName, idx) => h('option', { key: idx + 1, value: idx + 1, className: 'text-slate-900' }, mName)))
+            ),
+            h('div', { className: 'md:col-span-2' },
+              h('label', { className: 'block text-xs font-bold uppercase text-indigo-200 mb-1' }, 'Ano'),
+              h('select', {
+                value: selectedYear,
+                onChange: e => onChangeMonthYear(selectedMonth, Number(e.target.value)),
+                'aria-label': 'Ano da Escala',
+                className: 'w-full px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-white text-sm font-bold focus:outline-none'
+              }, yearOptions.map(yr => h('option', { key: yr, value: yr, className: 'text-slate-900' }, yr)))
+            ),
+            h('div', { className: 'md:col-span-4' },
+              h('label', { className: 'block text-xs font-bold uppercase text-indigo-200 mb-1' }, 'Período de Geração (Meses Futuros)'),
+              h('select', {
+                value: monthsCount,
+                onChange: e => setMonthsCount(Number(e.target.value)),
+                'aria-label': 'Período de Geração',
+                className: 'w-full px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-white text-sm font-bold focus:outline-none'
+              },
+                h('option', { value: 1, className: 'text-slate-900' }, 'Somente este mês (1 mês)'),
+                h('option', { value: 2, className: 'text-slate-900' }, '2 meses consecutivos'),
+                h('option', { value: 3, className: 'text-slate-900' }, '3 meses consecutivos (Trimestre)'),
+                h('option', { value: 6, className: 'text-slate-900' }, '6 meses consecutivos (Semestre)'),
+                h('option', { value: 12, className: 'text-slate-900' }, '12 meses consecutivos (Ano completo)')
+              )
+            ),
+            h('div', { className: 'md:col-span-3' },
+              h('label', { className: 'block text-xs font-bold uppercase text-indigo-200 mb-1' }, 'Limite Mensal / Coroinha'),
+              h('input', {
+                type: 'number', min: 1, max: 20, value: maxLimit,
+                onChange: e => setMaxLimit(Number(e.target.value)),
+                className: 'w-full px-3 py-2 rounded-xl bg-white/10 border border-white/20 text-white text-sm font-bold'
+              })
+            )
           ),
-          h('div', { className: 'md:col-span-9' },
+          h('div', null,
             h('label', { className: 'block text-xs font-bold uppercase text-indigo-200 mb-1.5' }, 'Paróquias / Comunidades Incluídas na Geração:'),
             h('div', { className: 'flex flex-wrap gap-2' },
               parishes.map(p => {
@@ -5064,6 +5151,25 @@ Error generating stack: `+a.message+`
             )
           )
         )
+      ),
+
+      // Quick bar of already created schedules (easy navigation across future months)
+      sortedSchedules.length > 0 && h('div', { className: 'bg-white rounded-2xl border border-slate-200 px-4 py-3 shadow-sm flex flex-wrap items-center gap-2' },
+        h('span', { className: 'text-xs font-bold uppercase text-slate-500 mr-1' }, `Escalas criadas (${sortedSchedules.length}):`),
+        sortedSchedules.map(sc => {
+          const isCur = sc.month === selectedMonth && sc.year === selectedYear;
+          return h('button', {
+            key: sc.id,
+            type: 'button',
+            onClick: () => onChangeMonthYear(sc.month, sc.year),
+            className: `px-3 py-1 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
+              isCur ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+            }`
+          },
+            h('span', { className: `w-2 h-2 rounded-full ${sc.status === 'PUBLICADA' ? 'bg-emerald-400' : 'bg-amber-400'}` }),
+            `${MONTHS[sc.month - 1].slice(0, 3)}/${sc.year}`
+          );
+        })
       ),
 
       // No Schedule Yet CTA for selected month/year
@@ -6375,7 +6481,7 @@ Error generating stack: `+a.message+`
         profiles: ['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'],
         summary: 'Operação completa da escala mensal: geração automática, revisão manual, confirmações e trocas.',
         sections: [
-          { heading: 'Gerar Escala Automaticamente (Coordenação/Admin)', body: '1) Selecione o mês e ano desejados na barra superior do calendário. 2) Abra "Etapas 3 e 4". 3) Escolha o limite mensal por coroinha e marque as paróquias incluídas. 4) Clique em "GERAR ESCALA". O motor calculará todas as datas reais do mês e distribuirá as equipes conforme as 8 regras rígidas e 7 critérios de equilíbrio.' },
+          { heading: 'Gerar Escala para Qualquer Mês ou Vários Meses Futuros (Coordenação/Admin)', body: 'Não há limitação ao mês atual ou ao mês seguinte: você pode criar escalas com quantos meses de antecedência desejar (inclusive para anos futuros). 1) Abra "Etapas 3 e 4". 2) Selecione livremente o "Mês Inicial da Escala" e o "Ano" (ou use a barra superior do calendário). 3) Em "Período de Geração (Meses Futuros)", escolha se deseja gerar somente o mês selecionado (1 mês) ou planejar vários meses consecutivos de uma só vez (2 meses, 3 meses/Trimestre, 6 meses/Semestre ou 12 meses/Ano completo). 4) Ajuste o limite mensal por coroinha e as paróquias incluídas e clique em "GERAR ESCALA". O motor calculará todas as datas reais de cada mês e distribuirá as equipes conforme as 8 regras rígidas e 7 critérios de equilíbrio. Utilize a barra "Escalas criadas" logo abaixo do painel para alternar rapidamente entre os meses já gerados.' },
           { heading: 'Editar Vagas e Resolver Conflitos', body: 'Clique em "Editar" em qualquer vaga para abrir o Assistente Manual: troque a função, veja os candidatos ordenados por pontuação, verifique o motivo de bloqueio dos inelegíveis, selecione um substituto, deixe a vaga aberta ou exclua a vaga. Use o botão "Regenerar" no cabeçalho de uma missa para recalcular apenas aquela celebração ou "+" para incluir uma vaga extra.' },
           { heading: 'Confirmar Presença e Solicitar Trocas (Todos os Perfis)', body: 'O Coroinha pode filtrar "Minhas Escalas", clicar em "✓ Confirmar" nas suas celebrações ou clicar em "Troca" para informar um imprevisto e sugerir um colega. A coordenação aprova ou recusa a troca na Etapa 5 (aba Trocas & Histórico), atualizando a escala automaticamente.' },
           { heading: 'Publicar ou Excluir a Escala do Mês', body: 'Após revisar, clique em "✓ Aprovar e Publicar" para oficializar a escala e notificar a equipe. Para refazer do zero ou remover a escala de um mês específico, utilize o botão "Excluir Escala" (disponível para Administrador ou Coordenador autorizado).' }
@@ -6387,7 +6493,7 @@ Error generating stack: `+a.message+`
         profiles: ['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'],
         summary: 'Como funciona o calendário inteligente multi-ano com anos bissextos e datas litúrgicas.',
         sections: [
-          { heading: 'Barra Global de Calendário', body: 'Logo abaixo do cabeçalho principal existe a barra de calendário inteligente: use as setas ◀ (Mês Anterior) e ▶ (Próximo Mês), escolha qualquer mês (Janeiro a Dezembro) e qualquer ano no seletor, ou clique em "Hoje" para retornar imediatamente ao mês atual.' },
+          { heading: 'Barra Global de Calendário e Planejamento Antecipado', body: 'Logo abaixo do cabeçalho principal existe a barra de calendário inteligente: use as setas ◀ (Mês Anterior) e ▶ (Próximo Mês), escolha qualquer mês (Janeiro a Dezembro) e qualquer ano futuro no seletor, ou clique em "Hoje" para retornar imediatamente ao mês atual. Você pode criar e consultar escalas além do mês seguinte (meses e anos futuros) diretamente na Etapa 3 e 4.' },
           { heading: 'Atualização Integrada', body: 'Ao mudar o mês ou ano, TODOS os módulos atualizam automaticamente: os indicadores da Visão Geral, a grade do Calendário Mensal, as datas litúrgicas sugeridas na Etapa 1, o período de coleta de disponibilidades na Etapa 2, a escala exibida nas Etapas 3 e 4 e os relatórios da Etapa 5.' },
           { heading: 'Anos Bissextos e Festas Móveis', body: 'O sistema calcula automaticamente anos bissextos (exibindo 29 de Fevereiro em 2024, 2028, 2032...) e todas as festas litúrgicas móveis da Igreja Católica (Quarta-feira de Cinzas, Semana Santa, Páscoa, Ascensão, Pentecostes, Corpus Christi, Cristo Rei e Advento) para qualquer ano selecionado.' }
         ]
@@ -7079,7 +7185,7 @@ Error generating stack: `+a.message+`
                   })
                 : activeTab === 'STAGE3_4'
                   ? h(Stage34Schedule, {
-                      parishes, celebrations, roles, acolytes, activeSchedule, activeConflicts, plannedOccurrences, liturgicalDates,
+                      parishes, celebrations, roles, acolytes, schedules, activeSchedule, activeConflicts, plannedOccurrences, liturgicalDates,
                       selectedMonth, selectedYear, userProfile, permissions, selectedAcolyteId,
                       initialDateFilter: jumpDateFilter, onChangeMonthYear: changeMonthYear,
                       onRefresh: () => loadData(selectedMonth, selectedYear),
