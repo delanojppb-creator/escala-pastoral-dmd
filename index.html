@@ -197,7 +197,11 @@
 (function() {
   'use strict';
 
-  const APP_VERSION = '2.1.0-pwa';
+  const APP_VERSION = '2.3.0-cloud-sync';
+  const DEFAULT_CLOUD_SYNC = {
+    endpointUrl: 'https://script.google.com/macros/s/AKfycbxOm4YSJ0ZBRZo8c3t2HWIXPeGM0wEJ17WBXmBok1i90MEkj99afKOGSbgpthz0NnU/exec',
+    token: 'DMD-SYNC-2026-SEGURO'
+  };
   const STORAGE_KEY = '__ESCALA_PASTORAL_DMD_V2__';
   const LEGACY_KEY = '__ESCALA_PASTORAL_STATE__';
   const SESSION_KEY = '__ESCALA_PASTORAL_DMD_SESSION__';
@@ -444,7 +448,9 @@
     });
     if (!Array.isArray(db.syncConflicts)) db.syncConflicts = [];
     if (!db.syncConfig || typeof db.syncConfig !== 'object') {
-      db.syncConfig = { endpointUrl: '', autoSync: true, lastSyncAt: null, lastServerCursor: 0 };
+      db.syncConfig = { endpointUrl: DEFAULT_CLOUD_SYNC.endpointUrl || '', autoSync: true, lastSyncAt: null, lastServerCursor: 0 };
+    } else if (!db.syncConfig.endpointUrl && DEFAULT_CLOUD_SYNC.endpointUrl) {
+      db.syncConfig.endpointUrl = DEFAULT_CLOUD_SYNC.endpointUrl;
     }
     return db;
   }
@@ -2069,16 +2075,26 @@
       return;
     }
 
-    // Generic lightweight delta for other entities (parishes, celebrations, acolytes, swaps, availabilities)
+    // Generic lightweight delta for other entities (parishes, celebrations, acolytes, swaps, users, permissions)
+    const entityGroup = path.split('/')[2] || 'record';
+    const uniqueKey = entityGroup === 'users'
+      ? `users:${(body && (body.acolyte_id || body.username)) || path}`
+      : entityGroup === 'swaps'
+        ? `swaps:${(body && body.schedule_slot_id) || Date.now()}`
+        : `${entityGroup}:${path}`;
     await enqueueSyncOperation({
-      entityType: path.split('/')[2] || 'record',
-      entityId: path,
+      entityType: entityGroup,
+      entityId: uniqueKey,
       method,
       path,
       baseRev: 1,
       nextRev: 2,
-      label: `${method} ${path}`,
-      payload: body || {},
+      label: entityGroup === 'users'
+        ? `Acesso/Usuário (${(body && (body.username || body.name)) || 'atualização'})`
+        : entityGroup === 'permissions'
+          ? 'Permissões e Segurança'
+          : `${method} ${path}`,
+      payload: body ? { ...body, password: body.password ? '[HASHED]' : undefined, adminPin: body.adminPin ? '[HASHED]' : undefined } : {},
       actorName,
       actorProfile
     });
@@ -2179,11 +2195,83 @@
     return { appliedCount, conflictsDetected };
   }
 
+  function getActiveSyncEndpoint(db) {
+    const cfgUrl = (db && db.syncConfig && db.syncConfig.endpointUrl) ? String(db.syncConfig.endpointUrl).trim() : '';
+    return cfgUrl || (DEFAULT_CLOUD_SYNC.endpointUrl || '');
+  }
+
+  function getActiveSyncToken() {
+    return (SYNC_RUNTIME_TOKEN && String(SYNC_RUNTIME_TOKEN).trim()) || DEFAULT_CLOUD_SYNC.token || '';
+  }
+
+  function applyScopedDataForCoroinha(db, user, scopedData) {
+    if (!scopedData || !user) return;
+    // Update/insert only this coroinha's user + acolyte + own published schedules + own notifications!
+    const aid = Number(user.acolyte_id);
+    if (scopedData.acolyte) {
+      const idx = (db.acolytes || []).findIndex(a => Number(a.id) === aid);
+      if (idx >= 0) db.acolytes[idx] = { ...db.acolytes[idx], ...scopedData.acolyte };
+      else db.acolytes.push(scopedData.acolyte);
+    }
+    if (Array.isArray(scopedData.schedules)) {
+      for (const sc of scopedData.schedules) {
+        const sIdx = (db.schedules || []).findIndex(x => x.year === sc.year && x.month === sc.month);
+        if (sIdx >= 0) {
+          const curSlots = (db.schedules[sIdx].slots || []).filter(sl => Number(sl.acolyte_id) !== aid);
+          db.schedules[sIdx].slots = [...curSlots, ...(sc.slots || [])];
+          db.schedules[sIdx].status = 'PUBLICADA';
+        } else {
+          db.schedules.push(sc);
+        }
+      }
+    }
+    if (Array.isArray(scopedData.notifications)) {
+      const existingIds = new Set((db.notifications || []).map(n => n.id));
+      for (const n of scopedData.notifications) {
+        if (!existingIds.has(n.id)) db.notifications.unshift(n);
+      }
+    }
+  }
+
+  function mergeCloudAdminState(db, adminState) {
+    if (!adminState) return;
+    if (Array.isArray(adminState.users) && adminState.users.length) {
+      db.users = adminState.users;
+    }
+    if (adminState.permissions) db.permissions = adminState.permissions;
+    if (adminState.security) db.security = ensureHashedSecurity(adminState.security);
+    if (Array.isArray(adminState.swapRequests)) db.swapRequests = adminState.swapRequests;
+    if (Array.isArray(adminState.notifications)) db.notifications = adminState.notifications;
+    if (Array.isArray(adminState.schedules) && adminState.schedules.length) {
+      const pendingSlotIds = new Set(SYNC_QUEUE_CACHE.filter(q => q.entityType === 'schedule_slot' && q.status !== 'SYNCED').map(q => Number(q.entityId)));
+      for (const rSc of adminState.schedules) {
+        const lIdx = (db.schedules || []).findIndex(x => x.year === rSc.year && x.month === rSc.month);
+        if (lIdx < 0) {
+          db.schedules.push(rSc);
+        } else {
+          const lMap = new Map((db.schedules[lIdx].slots || []).map(s => [Number(s.id), s]));
+          const nextSlots = (rSc.slots || []).map(rSl => {
+            const lSl = lMap.get(Number(rSl.id));
+            if (lSl && pendingSlotIds.has(Number(rSl.id))) return lSl;
+            if (lSl && (Number(lSl._rev) || 1) > (Number(rSl._rev) || 1)) return lSl;
+            return rSl;
+          });
+          db.schedules[lIdx].status = rSc.status;
+          db.schedules[lIdx].title = rSc.title;
+          db.schedules[lIdx].slots = nextSlots;
+          refreshScheduleStats(db, db.schedules[lIdx]);
+        }
+      }
+    }
+    ensureIndividualAccounts(db);
+  }
+
   function scheduleAutoSync() {
     if (autoSyncTimer) clearTimeout(autoSyncTimer);
     const db = MEM_DB;
     const cfg = db && db.syncConfig;
-    if (!cfg || !cfg.endpointUrl || cfg.autoSync === false) return;
+    const endpoint = getActiveSyncEndpoint(db);
+    if (!endpoint || (cfg && cfg.autoSync === false)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     autoSyncTimer = setTimeout(() => {
       runSyncNow({ reason: 'auto' }).catch(() => {});
@@ -2195,14 +2283,14 @@
     const db = loadDB();
     const session = loadSession(db);
     const cfg = db.syncConfig || { endpointUrl: '', autoSync: true, lastSyncAt: null, lastServerCursor: 0 };
+    const endpointUrl = getActiveSyncEndpoint(db);
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       emitSyncUpdate();
       return { ok: false, offline: true, message: 'Sem conexão com a internet. Suas alterações estão protegidas na fila local.' };
     }
 
-    if (!cfg.endpointUrl) {
-      // No remote server configured: verify local IndexedDB integrity and update status
+    if (!endpointUrl) {
       emitSyncUpdate();
       const pendingCount = SYNC_QUEUE_CACHE.filter(q => q.status === 'PENDING' || q.status === 'CONFLICT').length;
       return {
@@ -2212,7 +2300,7 @@
         pulledCount: 0,
         conflictsCount: (db.syncConflicts || []).filter(c => c.status === 'OPEN').length,
         message: pendingCount > 0
-          ? `Nenhum servidor remoto configurado. ${pendingCount} alteração(ões) salva(s) na fila local — configure uma URL ou exporte o Pacote Delta na Central de Sincronização.`
+          ? `Nenhum servidor remoto configurado. ${pendingCount} alteração(ões) salva(s) na fila local — cole a URL do Google Apps Script na Central de Sincronização.`
           : 'Base local IndexedDB verificada e íntegra.'
       };
     }
@@ -2223,27 +2311,63 @@
 
     try {
       const pendingToSend = SYNC_QUEUE_CACHE.filter(q => q.status === 'PENDING');
-      const headers = { 'Content-Type': 'application/json' };
-      if (SYNC_RUNTIME_TOKEN) headers['Authorization'] = `Bearer ${SYNC_RUNTIME_TOKEN}`;
+      const curUserObj = (db.users || []).find(u => Number(u.id) === Number(session.userId));
+      const isAdminOrCoord = session.profile === 'ADMINISTRADOR' || session.profile === 'COORDENADOR';
+      const hasAdminChanges = pendingToSend.some(op => op.entityType !== 'schedule_slot');
 
+      const reqPayload = {
+        action: 'sync',
+        token: getActiveSyncToken(),
+        appVersion: APP_VERSION,
+        deviceId: DEVICE_ID,
+        actorName: session.actorName,
+        actorProfile: session.profile,
+        actorUsername: session.username || (curUserObj && curUserObj.username) || '',
+        actorPasswordHash: (curUserObj && curUserObj.passwordHash) || '',
+        actorAcolyteId: session.acolyteId || null,
+        lastServerCursor: Number(cfg.lastServerCursor) || 0,
+        pendingOps: pendingToSend
+      };
+
+      // Send lightweight adminBundle when Admin/Coord pushes user/schedule/permission changes (or initial cloud seed)
+      if (isAdminOrCoord && (hasAdminChanges || !cfg.lastSyncAt || reason === 'manual')) {
+        reqPayload.adminBundle = {
+          users: db.users || [],
+          permissions: db.permissions,
+          security: ensureHashedSecurity(db.security),
+          parishes: db.parishes || [],
+          celebrations: db.celebrations || [],
+          acolytes: db.acolytes || [],
+          schedules: db.schedules || [],
+          swapRequests: db.swapRequests || [],
+          notifications: db.notifications || []
+        };
+        if (!cfg.lastSyncAt) {
+          reqPayload.fullSnapshot = {
+            parishes: db.parishes, roles: db.roles, celebrations: db.celebrations,
+            acolytes: db.acolytes, periods: db.periods, availabilities: db.availabilities,
+            schedules: db.schedules, swapRequests: db.swapRequests, notifications: db.notifications,
+            users: db.users, permissions: db.permissions, security: ensureHashedSecurity(db.security)
+          };
+        }
+      }
+
+      // CORS-free simple POST (text/plain;charset=utf-8 avoids OPTIONS preflight on Google Apps Script!)
       const fetchFn = origFetch || window.fetch;
-      const resp = await fetchFn(cfg.endpointUrl, {
+      const resp = await fetchFn(endpointUrl, {
         method: 'POST',
-        headers,
-        body: JSON.stringify({
-          appVersion: APP_VERSION,
-          deviceId: DEVICE_ID,
-          actorName: session.actorName,
-          actorProfile: session.profile,
-          lastServerCursor: Number(cfg.lastServerCursor) || 0,
-          pendingOps: pendingToSend
-        })
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(reqPayload)
       });
 
       if (!resp.ok) {
         throw new Error(`Servidor respondeu com HTTP ${resp.status}`);
       }
       const data = await resp.json();
+      if (data && data.ok === false) {
+        throw new Error(data.error || 'Erro retornado pelo servidor de sincronização');
+      }
 
       // 1. Handle server-reported conflicts FIRST (never drop conflicting local ops!)
       let serverConflicts = 0;
@@ -2267,8 +2391,21 @@
         }
       }
 
-      // 3. Reconcile remote changes pulled from server
-      const pullRes = await reconcileRemoteChanges(db, data.remoteChanges || [], session.actorName, session.profile);
+      // 3. Apply remote changes (scoped for COROINHA, full delta/adminState for ADMIN/COORD)
+      let pulledCount = 0;
+      let pullConflicts = 0;
+      if (session.profile === 'COROINHA' && data.scopedData) {
+        applyScopedDataForCoroinha(db, { acolyte_id: session.acolyteId }, data.scopedData);
+        await persistCoroinhaScopedVault(db, session);
+        pulledCount = (data.scopedData.schedules || []).length;
+      } else {
+        const pullRes = await reconcileRemoteChanges(db, data.remoteChanges || [], session.actorName, session.profile);
+        pulledCount = pullRes.appliedCount;
+        pullConflicts = pullRes.conflictsDetected;
+        if (data.adminState && serverConflicts === 0 && pullConflicts === 0) {
+          mergeCloudAdminState(db, data.adminState);
+        }
+      }
 
       // 4. Update lastSyncAt & server cursor
       db.syncConfig.lastSyncAt = data.serverTime || nowTimestamp();
@@ -2276,20 +2413,20 @@
       saveDB(db);
       await flushPersist();
 
-      const totalConflicts = serverConflicts + pullRes.conflictsDetected;
+      const totalConflicts = serverConflicts + pullConflicts;
       const msg = totalConflicts > 0
         ? `Sincronização concluída com ${totalConflicts} conflito(s) detectado(s). Abra a Central de Sincronização para escolher a versão correta.`
-        : `Sincronização concluída! ${syncedCount} enviada(s) • ${pullRes.appliedCount} recebida(s).`;
+        : `Sincronização concluída! ${syncedCount} enviada(s) • ${pulledCount} atualizada(s).`;
 
       syncInFlight = false;
       emitSyncUpdate();
       try {
         window.dispatchEvent(new CustomEvent('dmd:sync-completed', {
-          detail: { ok: true, reason, syncedCount, pulledCount: pullRes.appliedCount, conflictsCount: totalConflicts, message: msg }
+          detail: { ok: true, reason, syncedCount, pulledCount, conflictsCount: totalConflicts, message: msg }
         }));
       } catch (e) {}
 
-      return { ok: true, syncedCount, pulledCount: pullRes.appliedCount, conflictsCount: totalConflicts, message: msg };
+      return { ok: true, syncedCount, pulledCount, conflictsCount: totalConflicts, message: msg };
     } catch (err) {
       syncInFlight = false;
       emitSyncUpdate();
@@ -2405,6 +2542,51 @@
       if (!uname || !pwd) {
         return jsonResp({ error: 'Informe usuário e senha.' }, 400);
       }
+      const pwdHash = hashUserPassword(uname, pwd);
+
+      // If Cloud Sync server is configured & online, try cloud login first so newly created passwords work on ANY phone!
+      const cloudUrl = getActiveSyncEndpoint(db);
+      if (cloudUrl && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        try {
+          const fetchFn = origFetch || window.fetch;
+          const cResp = await fetchFn(cloudUrl, {
+            method: 'POST',
+            redirect: 'follow',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'login',
+              token: getActiveSyncToken(),
+              username: uname,
+              passwordHash: pwdHash
+            })
+          });
+          if (cResp && cResp.ok) {
+            const cData = await cResp.json();
+            if (cData && cData.ok && cData.user) {
+              const cu = cData.user;
+              // Sync user record locally (only hash, never plaintext)
+              const existingIdx = (db.users || []).findIndex(u => String(u.username || '').toLowerCase() === String(cu.username || '').toLowerCase());
+              const localUserRec = { ...cu, passwordHash: pwdHash, active: true };
+              if (existingIdx >= 0) db.users[existingIdx] = { ...db.users[existingIdx], ...localUserRec };
+              else db.users.push(localUserRec);
+
+              if (cu.profile === 'COROINHA' && cData.scopedData) {
+                applyScopedDataForCoroinha(db, cu, cData.scopedData);
+              } else if (cData.fullDB && (cu.profile === 'ADMINISTRADOR' || cu.profile === 'COORDENADOR')) {
+                mergeCloudAdminState(db, cData.fullDB);
+              }
+              db.syncConfig.lastSyncAt = cData.serverTime || nowTimestamp();
+              if (cData.serverCursor !== undefined) db.syncConfig.lastServerCursor = Number(cData.serverCursor) || db.syncConfig.lastServerCursor;
+              saveDB(db);
+            } else if (cData && cData.status === 401) {
+              return jsonResp({ error: cData.error || 'Usuário ou senha inválidos.' }, 401);
+            }
+          }
+        } catch (e) {
+          // Graceful fallback to local IndexedDB authentication when cloud is unreachable
+        }
+      }
+
       const user = (db.users || []).find(u => String(u.username || '').trim().toLowerCase() === uname);
       if (!user || user.active === false) {
         return jsonResp({ error: 'Usuário ou senha inválidos, ou acesso desativado.' }, 401);
