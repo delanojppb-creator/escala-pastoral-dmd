@@ -261,6 +261,23 @@
     return sha256Hex(PIN_SALT + String(rawPin || '').trim());
   }
 
+  function hashUserPassword(username, rawPassword) {
+    const u = String(username || '').trim().toLowerCase();
+    const p = String(rawPassword || '');
+    return sha256Hex(`DMD-AUTH-V2::${u}::${p}`);
+  }
+
+  function makeAcolyteUid(id) {
+    return `DMD-AC-${String(Number(id) || 0).padStart(4, '0')}`;
+  }
+
+  function makeUsernameSlug(name, id) {
+    const base = String(name || 'coroinha')
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 18) || 'coroinha';
+    return `${base}.${id}`;
+  }
+
   const DEFAULT_PIN_HASH = hashPin('2026');
 
   function ensureHashedSecurity(sec) {
@@ -684,9 +701,12 @@
     return [
       {
         id: 1,
+        uid: 'DMD-USR-0001',
         name: 'Administrador Geral DMD',
         username: 'admin',
         profile: 'ADMINISTRADOR',
+        acolyte_id: null,
+        passwordHash: hashUserPassword('admin', 'admin2026'),
         active: true,
         parish_ids: [],
         notes: 'Acesso completo ao sistema, usuários, permissões, cadastros e backups.',
@@ -694,9 +714,12 @@
       },
       {
         id: 2,
+        uid: 'DMD-USR-0002',
         name: 'Diác. Marcos & Ana Paula',
         username: 'coord.geisel',
         profile: 'COORDENADOR',
+        acolyte_id: null,
+        passwordHash: hashUserPassword('coord.geisel', 'coord2026'),
         active: true,
         parish_ids: [p1],
         notes: 'Coordenação Pastoral — Comunidade GEISEL.',
@@ -704,15 +727,107 @@
       },
       {
         id: 3,
+        uid: 'DMD-USR-0003',
         name: 'Carlos Eduardo Silva',
         username: 'coord.bessa',
         profile: 'COORDENADOR',
+        acolyte_id: null,
+        passwordHash: hashUserPassword('coord.bessa', 'coord2026'),
         active: true,
         parish_ids: [p2],
         notes: 'Coordenação Pastoral — Comunidade BESSA.',
         created_at: nowTimestamp()
       }
     ];
+  }
+
+  function ensureIndividualAccounts(db) {
+    if (!db || typeof db !== 'object') return db;
+    // 1. Guarantee permanent unique internal ID (acolyte_uid) on every acolyte
+    (db.acolytes || []).forEach(ac => {
+      if (!ac.acolyte_uid) ac.acolyte_uid = makeAcolyteUid(ac.id);
+    });
+    // 2. Ensure users have uid & hashed passwords (never plaintext)
+    if (!Array.isArray(db.users) || db.users.length === 0) {
+      db.users = defaultUsers(db.parishes);
+    }
+    db.users.forEach(u => {
+      if (!u.uid) u.uid = `DMD-USR-${String(Number(u.id) || 0).padStart(4, '0')}`;
+      if (u.password) {
+        u.passwordHash = hashUserPassword(u.username, u.password);
+        delete u.password;
+      }
+      if (!u.passwordHash) {
+        const defPwd = u.profile === 'ADMINISTRADOR' ? 'admin2026' : u.profile === 'COORDENADOR' ? 'coord2026' : 'dmd2026';
+        u.passwordHash = hashUserPassword(u.username, defPwd);
+      }
+      if (u.profile === 'COROINHA' && u.acolyte_id) {
+        const ac = (db.acolytes || []).find(a => Number(a.id) === Number(u.acolyte_id));
+        if (ac) u.acolyte_uid = ac.acolyte_uid;
+      }
+    });
+    // 3. Seed two individual Coroinha test accounts linked to distinct scheduled acolytes in the latest published schedule (non-destructive)
+    const pubSchedules = (db.schedules || []).filter(sc => sc.status === 'PUBLICADA').slice().sort((a, b) => (b.year * 12 + b.month) - (a.year * 12 + a.month));
+    const latestPub = pubSchedules[0] || null;
+    const seenDatesByAc = new Map();
+    const scanSchedules = latestPub ? [latestPub, ...pubSchedules.slice(1)] : pubSchedules;
+    for (const sc of scanSchedules) {
+      for (const sl of (sc.slots || [])) {
+        if (!sl.acolyte_id || sl.is_notice_slot) continue;
+        const aid = Number(sl.acolyte_id);
+        if (!seenDatesByAc.has(aid)) seenDatesByAc.set(aid, new Set());
+        seenDatesByAc.get(aid).add(`${sl.date}|${sl.time}`);
+      }
+      if (latestPub && sc === latestPub && seenDatesByAc.size >= 2) break;
+    }
+    const scheduledIds = [];
+    for (const [aid, dateSet] of seenDatesByAc.entries()) {
+      if (dateSet.size >= 1) scheduledIds.push(aid);
+    }
+    const acA = (db.acolytes || []).find(a => a.id === scheduledIds[0]) || (db.acolytes || [])[0];
+    const acB = (db.acolytes || []).find(a => {
+      if (!acA || a.id === acA.id) return false;
+      const dA = seenDatesByAc.get(acA.id) || new Set();
+      const dB = seenDatesByAc.get(a.id) || new Set();
+      if (dB.size === 0) return false;
+      // Pick an acolyte with at least one different date/celebration
+      for (const dt of dB) { if (!dA.has(dt)) return true; }
+      return false;
+    }) || (db.acolytes || []).find(a => acA && a.id !== acA.id);
+
+    if (acA && !db.users.some(u => u.username === 'coroinha.a')) {
+      db.users.push({
+        id: nextId(db.users),
+        uid: `DMD-USR-${String(nextId(db.users)).padStart(4, '0')}`,
+        name: acA.full_name,
+        username: 'coroinha.a',
+        profile: 'COROINHA',
+        acolyte_id: acA.id,
+        acolyte_uid: acA.acolyte_uid,
+        passwordHash: hashUserPassword('coroinha.a', 'dmd1234'),
+        active: true,
+        parish_ids: acA.allowed_parish_ids || [],
+        notes: `Acesso individual vinculado ao ID ${acA.acolyte_uid} (Usuário de teste A).`,
+        created_at: nowTimestamp()
+      });
+    }
+    if (acB && !db.users.some(u => u.username === 'coroinha.b')) {
+      db.users.push({
+        id: nextId(db.users),
+        uid: `DMD-USR-${String(nextId(db.users)).padStart(4, '0')}`,
+        name: acB.full_name,
+        username: 'coroinha.b',
+        profile: 'COROINHA',
+        acolyte_id: acB.id,
+        acolyte_uid: acB.acolyte_uid,
+        passwordHash: hashUserPassword('coroinha.b', 'dmd5678'),
+        active: true,
+        parish_ids: acB.allowed_parish_ids || [],
+        notes: `Acesso individual vinculado ao ID ${acB.acolyte_uid} (Usuário de teste B).`,
+        created_at: nowTimestamp()
+      });
+    }
+    return db;
   }
 
   function nextId(arr) {
@@ -832,7 +947,7 @@
       parsed.excelWorkbook = deepClone(window.__INITIAL_BOOTSTRAP__.excelWorkbook);
     }
     parsed.appVersion = APP_VERSION;
-    return ensureRecordRevs(parsed);
+    return ensureIndividualAccounts(ensureRecordRevs(parsed));
   }
 
   function readLegacyLocalStorageDB() {
@@ -984,86 +1099,157 @@
     try { await persistChain; } catch (e) {}
   }
 
+  function sanitizeUserPublic(u, includeNotes = false) {
+    if (!u) return null;
+    const out = {
+      id: u.id,
+      uid: u.uid || `DMD-USR-${String(Number(u.id) || 0).padStart(4, '0')}`,
+      name: u.name,
+      username: u.username,
+      profile: u.profile,
+      acolyte_id: u.acolyte_id || null,
+      acolyte_uid: u.acolyte_uid || (u.acolyte_id ? makeAcolyteUid(u.acolyte_id) : null),
+      active: u.active !== false,
+      parish_ids: Array.isArray(u.parish_ids) ? u.parish_ids : [],
+      created_at: u.created_at || ''
+    };
+    if (includeNotes) out.notes = u.notes || '';
+    return out;
+  }
+
+  // STRICT ISOLATION: COROINHA receives ONLY their own record — ZERO names or data of other acolytes!
   function sanitizeAcolytesForProfile(acolytes, session) {
     if (!Array.isArray(acolytes)) return [];
     if (session.profile !== 'COROINHA') return acolytes;
-    return acolytes.map(a => {
-      if (Number(a.id) === Number(session.acolyteId)) return a;
-      return {
-        id: a.id,
-        full_name: a.full_name,
-        phone: '',
-        home_parish_id: a.home_parish_id,
-        home_parish_name: a.home_parish_name,
-        birth_date: '',
-        entry_date: '',
-        formation_date: '',
-        experience_months: a.experience_months || 0,
-        classification: a.classification,
-        enabled_role_ids: a.enabled_role_ids || [],
-        allowed_parish_ids: a.allowed_parish_ids || [],
-        habitual_days: [],
-        habitual_shifts: [],
-        specific_unavailabilities: [],
-        max_monthly_limit: a.max_monthly_limit || 8,
-        status: a.status,
-        formation_notes: '',
-        history_count_last_3m: a.history_count_last_3m || 0,
-        share_token: '',
-        aliases: a.aliases || []
-      };
-    });
+    const own = acolytes.find(a => Number(a.id) === Number(session.acolyteId));
+    return own ? [deepClone(own)] : [];
+  }
+
+  // STRICT ISOLATION: COROINHA receives ONLY their own slots from PUBLISHED schedules!
+  function sanitizeScheduleForCoroinha(schedule, acolyteId) {
+    if (!schedule || schedule.status !== 'PUBLICADA') return null;
+    const ownSlots = (schedule.slots || []).filter(s => !s.is_notice_slot && Number(s.acolyte_id) === Number(acolyteId));
+    return {
+      id: schedule.id,
+      month: schedule.month,
+      year: schedule.year,
+      title: `Minhas Escalas — ${MONTH_NAMES[(schedule.month || 1) - 1]}/${schedule.year}`,
+      status: schedule.status,
+      total_slots: ownSlots.length,
+      filled_slots: ownSlots.length,
+      alerts: [],
+      updated_at: schedule.updated_at || '',
+      slots: deepClone(ownSlots)
+    };
+  }
+
+  // Scoped Offline Vault for Coroinha (Section 7: stores ONLY the authenticated coroinha's own data!)
+  async function persistCoroinhaScopedVault(db, session) {
+    if (!session || session.profile !== 'COROINHA' || !session.acolyteId) return;
+    const ac = (db.acolytes || []).find(a => Number(a.id) === Number(session.acolyteId));
+    if (!ac) return;
+    const ownSlots = [];
+    for (const sc of (db.schedules || [])) {
+      if (sc.status !== 'PUBLICADA') continue;
+      for (const sl of (sc.slots || [])) {
+        if (!sl.is_notice_slot && Number(sl.acolyte_id) === Number(session.acolyteId)) {
+          ownSlots.push({ ...deepClone(sl), schedule_id: sc.id, schedule_month: sc.month, schedule_year: sc.year });
+        }
+      }
+    }
+    const ownNotifs = (db.notifications || []).filter(n =>
+      Number(n.target_acolyte_id) === Number(session.acolyteId)
+    );
+    await idbPut('meta', {
+      key: 'coroinha_vault',
+      acolyteId: ac.id,
+      acolyteUid: ac.acolyte_uid || makeAcolyteUid(ac.id),
+      username: session.username || '',
+      fullName: ac.full_name,
+      ownSlots,
+      ownNotifications: ownNotifs,
+      updatedAt: nowTimestamp()
+    }).catch(() => {});
   }
 
   function signSession(session, db) {
     const sec = ensureHashedSecurity(db && db.security);
-    return sha256Hex(`${session.profile}|${session.userId}|${session.acolyteId}|${sec.adminPinHash.slice(0, 16)}`).slice(0, 24);
+    return sha256Hex(`${session.authenticated ? '1' : '0'}|${session.profile}|${session.userId}|${session.acolyteId}|${session.username || ''}|${sec.adminPinHash.slice(0, 16)}`).slice(0, 32);
   }
 
   function loadSession(db) {
     const firstAc = (db.acolytes && db.acolytes[0]) ? db.acolytes[0].id : 1;
-    const sec = ensureHashedSecurity(db && db.security);
     try {
       const raw = localStorage.getItem(SESSION_KEY);
       if (raw) {
         const s = JSON.parse(raw);
+        if (s && s.authenticated === false) {
+          return { authenticated: false, profile: 'GUEST', userId: null, username: '', acolyteId: null, acolyteUid: '', actorName: '' };
+        }
         if (s && ['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'].includes(s.profile)) {
-          // Prevent offline/localStorage tampering when Admin PIN lock is active
-          let resolvedProfile = s.profile;
-          if (sec.requireAdminPin && (resolvedProfile === 'ADMINISTRADOR' || resolvedProfile === 'COORDENADOR')) {
-            const expectedSig = signSession({ profile: resolvedProfile, userId: s.userId, acolyteId: s.acolyteId }, db);
-            if (s.sig && s.sig !== expectedSig) {
-              resolvedProfile = 'COROINHA';
-            }
+          const expectedSig = signSession({
+            authenticated: s.authenticated !== false,
+            profile: s.profile,
+            userId: s.userId,
+            acolyteId: s.acolyteId,
+            username: s.username || ''
+          }, db);
+          // Reject tampered session in localStorage!
+          if (s.sig && s.sig !== expectedSig) {
+            return { authenticated: false, profile: 'GUEST', userId: null, username: '', acolyteId: null, acolyteUid: '', actorName: '' };
           }
-          const validAc = db.acolytes.some(a => a.id === s.acolyteId) ? s.acolyteId : firstAc;
-          const validUser = db.users.find(u => u.id === s.userId && u.active) || db.users.find(u => u.profile === resolvedProfile && u.active) || db.users[0];
+          const validUser = db.users.find(u => u.id === Number(s.userId) && u.active !== false);
+          if (s.profile === 'COROINHA') {
+            const boundAcId = (validUser && validUser.profile === 'COROINHA' && validUser.acolyte_id) ? Number(validUser.acolyte_id) : Number(s.acolyteId);
+            const acObj = db.acolytes.find(a => Number(a.id) === boundAcId);
+            if (!acObj) return { authenticated: false, profile: 'GUEST', userId: null, username: '', acolyteId: null, acolyteUid: '', actorName: '' };
+            return {
+              authenticated: true,
+              profile: 'COROINHA',
+              userId: validUser ? validUser.id : s.userId,
+              uid: validUser ? validUser.uid : (s.uid || ''),
+              username: (validUser && validUser.username) || s.username || '',
+              acolyteId: acObj.id,
+              acolyteUid: acObj.acolyte_uid || makeAcolyteUid(acObj.id),
+              actorName: acObj.full_name
+            };
+          }
+          const adminOrCoord = validUser || db.users.find(u => u.profile === s.profile && u.active !== false) || db.users[0];
           return {
-            profile: resolvedProfile,
-            userId: validUser ? validUser.id : 1,
-            acolyteId: validAc,
-            actorName: resolvedProfile === 'COROINHA'
-              ? ((db.acolytes.find(a => a.id === validAc) || {}).full_name || 'Coroinha')
-              : (validUser ? validUser.name : (resolvedProfile === 'ADMINISTRADOR' ? 'Administrador Geral' : 'Coordenador Pastoral'))
+            authenticated: true,
+            profile: adminOrCoord ? adminOrCoord.profile : s.profile,
+            userId: adminOrCoord ? adminOrCoord.id : 1,
+            uid: adminOrCoord ? adminOrCoord.uid : 'DMD-USR-0001',
+            username: adminOrCoord ? adminOrCoord.username : 'admin',
+            acolyteId: firstAc,
+            acolyteUid: makeAcolyteUid(firstAc),
+            actorName: adminOrCoord ? adminOrCoord.name : 'Administrador Geral'
           };
         }
       }
     } catch (e) { /* ignore */ }
-    const defaultProfile = sec.requireAdminPin ? 'COROINHA' : 'ADMINISTRADOR';
+    // Unauthenticated by default on a fresh device (prevents exposing schedules before login!)
     return {
-      profile: defaultProfile,
-      userId: (db.users[0] && db.users[0].id) || 1,
-      acolyteId: firstAc,
-      actorName: defaultProfile === 'COROINHA'
-        ? ((db.acolytes.find(a => a.id === firstAc) || {}).full_name || 'Coroinha')
-        : ((db.users[0] && db.users[0].name) || 'Administrador Geral DMD')
+      authenticated: false,
+      profile: 'GUEST',
+      userId: null,
+      uid: '',
+      username: '',
+      acolyteId: null,
+      acolyteUid: '',
+      actorName: ''
     };
   }
 
   function saveSession(session, dbRef = null) {
     try {
       const db = dbRef || loadDB();
-      const payload = { ...session, sig: signSession(session, db), updatedAt: nowTimestamp() };
+      const payload = {
+        ...session,
+        authenticated: session.authenticated !== false,
+        sig: signSession({ ...session, authenticated: session.authenticated !== false }, db),
+        updatedAt: nowTimestamp()
+      };
       localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
     } catch (e) { /* ignore */ }
   }
@@ -2208,11 +2394,154 @@
     const actorName = body.actorName || session.actorName;
     const actorProfile = session.profile;
 
+    // 0. PUBLIC AUTH ROUTES (allowed before login)
+    if (method === 'GET' && path === '/api/auth/me') {
+      return jsonResp({ ok: true, authenticated: !!session.authenticated, session, appVersion: APP_VERSION });
+    }
+
+    if (method === 'POST' && path === '/api/auth/login') {
+      const uname = String(body.username || '').trim().toLowerCase();
+      const pwd = String(body.password || '');
+      if (!uname || !pwd) {
+        return jsonResp({ error: 'Informe usuário e senha.' }, 400);
+      }
+      const user = (db.users || []).find(u => String(u.username || '').trim().toLowerCase() === uname);
+      if (!user || user.active === false) {
+        return jsonResp({ error: 'Usuário ou senha inválidos, ou acesso desativado.' }, 401);
+      }
+      if (hashUserPassword(user.username, pwd) !== user.passwordHash) {
+        addAudit(db, uname, 'GUEST', 'FALHA_LOGIN', `Tentativa de login com senha incorreta para "${uname}".`);
+        saveDB(db);
+        return jsonResp({ error: 'Usuário ou senha inválidos.' }, 401);
+      }
+
+      let boundAcId = null;
+      let boundAcUid = '';
+      let displayName = user.name;
+      if (user.profile === 'COROINHA') {
+        const ac = (db.acolytes || []).find(a => Number(a.id) === Number(user.acolyte_id));
+        if (!ac) {
+          return jsonResp({ error: 'Este acesso de coroinha não está vinculado a um cadastro válido. Contate o Administrador.' }, 403);
+        }
+        boundAcId = ac.id;
+        boundAcUid = ac.acolyte_uid || makeAcolyteUid(ac.id);
+        displayName = ac.full_name;
+      } else {
+        boundAcId = (db.acolytes[0] && db.acolytes[0].id) || 1;
+        boundAcUid = makeAcolyteUid(boundAcId);
+      }
+
+      const nextSession = {
+        authenticated: true,
+        profile: user.profile,
+        userId: user.id,
+        uid: user.uid || `DMD-USR-${String(user.id).padStart(4, '0')}`,
+        username: user.username,
+        acolyteId: boundAcId,
+        acolyteUid: boundAcUid,
+        actorName: displayName
+      };
+      saveSession(nextSession, db);
+      if (user.profile === 'COROINHA') {
+        await persistCoroinhaScopedVault(db, nextSession);
+      }
+      addAudit(db, displayName, user.profile, 'LOGIN_INDIVIDUAL', `Acesso autenticado (${user.username} • ${user.profile}${boundAcUid && user.profile === 'COROINHA' ? ' • ' + boundAcUid : ''}).`);
+      saveDB(db);
+      return jsonResp({ ok: true, session: nextSession });
+    }
+
+    if (method === 'GET' && path === '/api/storage/status') {
+      return jsonResp({ ok: true, ...PastoralEngine.getStorageStatus() });
+    }
+
+    if (method === 'POST' && path === '/api/auth/logout') {
+      const clearDeviceData = !!body.clearDeviceData;
+      if (clearDeviceData) {
+        try {
+          localStorage.removeItem(STORAGE_KEY);
+          localStorage.removeItem(LEGACY_KEY);
+          localStorage.removeItem(SESSION_KEY);
+          sessionStorage.clear();
+        } catch (e) {}
+        await idbClearAllAndDelete();
+        MEM_DB = null;
+        return jsonResp({ ok: true, cleared: true, message: 'Sessão encerrada e dados locais removidos com segurança deste aparelho.' });
+      }
+      const guestSession = { authenticated: false, profile: 'GUEST', userId: null, uid: '', username: '', acolyteId: null, acolyteUid: '', actorName: '' };
+      if (session.authenticated) {
+        addAudit(db, actorName, actorProfile, 'LOGOUT_SEGURO', `Encerrou sessão (${session.username || actorProfile}) com segurança.`);
+        saveDB(db);
+      }
+      saveSession(guestSession, db);
+      return jsonResp({ ok: true, cleared: false, session: guestSession, message: 'Sessão encerrada com segurança.' });
+    }
+
+    // AUTHENTICATION GATE: all data endpoints require a valid authenticated session!
+    if (!session.authenticated) {
+      return jsonResp({ error: 'Autenticação necessária para acessar o sistema.', requireLogin: true }, 401);
+    }
+
     // 1. GET /api/bootstrap?month=M&year=Y
     if (method === 'GET' && path === '/api/bootstrap') {
       const now = new Date();
       const month = Math.min(12, Math.max(1, Number(params.get('month')) || (now.getMonth() + 1)));
       const year = Math.min(2100, Math.max(2000, Number(params.get('year')) || now.getFullYear()));
+
+      // STRICT PRIVACY ISOLATION FOR COROINHA (ZERO DATA OF OTHER COROINHAS!)
+      if (session.profile === 'COROINHA') {
+        const rawSched = db.schedules.find(s => s.month === month && s.year === year && s.status === 'PUBLICADA') || null;
+        const ownActiveSched = sanitizeScheduleForCoroinha(rawSched, session.acolyteId);
+        const ownSchedulesMeta = (db.schedules || [])
+          .filter(s => s.status === 'PUBLICADA' && (s.slots || []).some(sl => !sl.is_notice_slot && Number(sl.acolyte_id) === Number(session.acolyteId)))
+          .map(s => {
+            const ownCount = (s.slots || []).filter(sl => !sl.is_notice_slot && Number(sl.acolyte_id) === Number(session.acolyteId)).length;
+            return { id: s.id, month: s.month, year: s.year, status: s.status, title: `Minhas Escalas — ${MONTH_NAMES[(s.month || 1) - 1]}/${s.year}`, slots_count: ownCount };
+          });
+        const ownAcolyte = sanitizeAcolytesForProfile(db.acolytes, session);
+        const ownParishIds = new Set((ownAcolyte[0] && ownAcolyte[0].allowed_parish_ids) || []);
+        if (ownActiveSched) (ownActiveSched.slots || []).forEach(sl => ownParishIds.add(sl.parish_id));
+        const ownParishes = (db.parishes || []).filter(p => ownParishIds.has(p.id) || ownParishIds.size === 0).map(p => ({
+          id: p.id, parish_name: p.parish_name, community_name: p.community_name, address: p.address || ''
+        }));
+        const ownNotifications = (db.notifications || []).filter(n =>
+          Number(n.target_acolyte_id) === Number(session.acolyteId) || n.target_role === 'COROINHA'
+        );
+        const ownSwaps = (db.swapRequests || [])
+          .filter(sw => Number(sw.requester_acolyte_id) === Number(session.acolyteId))
+          .map(sw => ({ ...sw, target_acolyte_id: null, target_name: null }));
+
+        await persistCoroinhaScopedVault(db, session);
+
+        return jsonResp({
+          month,
+          year,
+          isLeapYear: isLeapYear(year),
+          daysInMonth: daysInMonth(year, month),
+          parishes: ownParishes,
+          roles: db.roles,
+          celebrations: [],
+          acolytes: ownAcolyte,
+          periods: db.periods,
+          availabilities: db.availabilities.filter(a => a.month === month && a.year === year && Number(a.acolyte_id) === Number(session.acolyteId)),
+          schedules: ownSchedulesMeta,
+          activeSchedule: ownActiveSched,
+          excelWorkbook: null,
+          activeConflicts: [],
+          liturgicalDates: getLiturgicalDatesForMonth(year, month),
+          plannedOccurrences: [],
+          swapRequests: ownSwaps,
+          notifications: ownNotifications,
+          auditLogs: [],
+          users: [],
+          permissions: { coordinator: {} },
+          security: { requireAdminPin: !!(db.security && db.security.requireAdminPin) },
+          storageInfo: PastoralEngine.getStorageStatus(),
+          syncInfo: computeSyncSummary(db),
+          syncConflicts: [],
+          appVersion: APP_VERSION,
+          session
+        });
+      }
 
       const monthAvailabilities = db.availabilities.filter(a => a.month === month && a.year === year);
       const activeSchedule = db.schedules.find(s => s.month === month && s.year === year) || null;
@@ -2234,32 +2563,13 @@
         notes: o.celebration.notes || ''
       }));
 
-      // Filter notifications for current profile
       const visibleNotifications = db.notifications.filter(n => {
         if (session.profile === 'ADMINISTRADOR') return true;
-        if (session.profile === 'COORDENADOR') return n.target_role !== 'ADMINISTRADOR';
-        return n.target_role === 'TODOS' || n.target_role === 'COROINHA' || Number(n.target_acolyte_id) === Number(session.acolyteId);
+        return n.target_role !== 'ADMINISTRADOR' && n.target_role !== 'COROINHA_INDIVIDUAL';
       });
-
-      // Filter swap requests for Coroinha (own only)
-      const visibleSwaps = session.profile === 'COROINHA'
-        ? db.swapRequests.filter(sw => Number(sw.requester_acolyte_id) === Number(session.acolyteId) || Number(sw.target_acolyte_id) === Number(session.acolyteId))
-        : db.swapRequests;
-
-      // Filter audit logs for Coroinha (own actions only)
-      const visibleAudits = session.profile === 'COROINHA'
-        ? db.auditLogs.filter(al => normalizeText(al.actor_name) === normalizeText(session.actorName))
-        : db.auditLogs;
-
-      const visibleAvailabilities = session.profile === 'COROINHA'
-        ? monthAvailabilities.filter(a => Number(a.acolyte_id) === Number(session.acolyteId))
-        : monthAvailabilities;
-      const visibleAcolytes = sanitizeAcolytesForProfile(db.acolytes, session);
       const visibleUsers = session.profile === 'ADMINISTRADOR'
-        ? db.users
-        : session.profile === 'COORDENADOR'
-          ? db.users.map(({ notes, ...u }) => u)
-          : [];
+        ? db.users.map(u => sanitizeUserPublic(u, true))
+        : db.users.map(u => sanitizeUserPublic(u, false));
 
       return jsonResp({
         month,
@@ -2269,32 +2579,88 @@
         parishes: db.parishes,
         roles: db.roles,
         celebrations: db.celebrations,
-        acolytes: visibleAcolytes,
+        acolytes: db.acolytes,
         periods: db.periods,
-        availabilities: visibleAvailabilities,
+        availabilities: monthAvailabilities,
         schedules: db.schedules.map(({ slots, ...meta }) => ({ ...meta, slots_count: (slots || []).length })),
         activeSchedule,
         excelWorkbook: db.excelWorkbook || null,
         activeConflicts,
         liturgicalDates,
         plannedOccurrences,
-        swapRequests: visibleSwaps,
+        swapRequests: db.swapRequests,
         notifications: visibleNotifications,
-        auditLogs: visibleAudits,
+        auditLogs: db.auditLogs,
         users: visibleUsers,
         permissions: db.permissions,
         security: { requireAdminPin: !!(db.security && db.security.requireAdminPin) },
         storageInfo: PastoralEngine.getStorageStatus(),
         syncInfo: computeSyncSummary(db),
-        syncConflicts: session.profile === 'COROINHA' ? [] : (db.syncConflicts || []).filter(c => c.status === 'OPEN'),
+        syncConflicts: (db.syncConflicts || []).filter(c => c.status === 'OPEN'),
         appVersion: APP_VERSION,
         session
       });
     }
 
-    // 1B. STORAGE, PWA & SYNC ROUTES
-    if (method === 'GET' && path === '/api/storage/status') {
-      return jsonResp({ ok: true, ...PastoralEngine.getStorageStatus() });
+    // 1C. COORDINATOR CONFIRMATION DASHBOARD INDICATORS (ADMIN & COORD ONLY)
+    if (method === 'GET' && path === '/api/coordinator/confirmations') {
+      if (session.profile === 'COROINHA') {
+        return jsonResp({ error: 'Acesso negado: painel de acompanhamento é restrito à Coordenação.' }, 403);
+      }
+      const nowD = new Date();
+      const month = Math.min(12, Math.max(1, Number(params.get('month')) || (nowD.getMonth() + 1)));
+      const year = Math.min(2100, Math.max(2000, Number(params.get('year')) || nowD.getFullYear()));
+      const celebrationFilter = params.get('celebration') || 'ALL';
+      const acolyteFilter = params.get('acolyteId') ? Number(params.get('acolyteId')) : null;
+      const sc = db.schedules.find(s => s.month === month && s.year === year) || null;
+      const rawSlots = (sc && Array.isArray(sc.slots)) ? sc.slots.filter(sl => !sl.is_notice_slot && sl.acolyte_id) : [];
+
+      const celebrationsList = Array.from(new Set(rawSlots.map(sl => `${sl.date}|${sl.time}|${sl.celebration_title}`)))
+        .map(k => {
+          const [dt, tm, title] = k.split('|');
+          return { key: k, date: dt, time: tm, title, label: `${dt.split('-').reverse().join('/')} ${tm} — ${title}` };
+        })
+        .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+
+      const filtered = rawSlots.filter(sl => {
+        if (celebrationFilter !== 'ALL' && `${sl.date}|${sl.time}|${sl.celebration_title}` !== celebrationFilter) return false;
+        if (acolyteFilter && Number(sl.acolyte_id) !== acolyteFilter) return false;
+        return true;
+      });
+
+      const uniqueAcolytes = new Set(filtered.map(sl => Number(sl.acolyte_id)));
+      const indicators = {
+        totalScheduledSlots: filtered.length,
+        totalUniqueAcolytes: uniqueAcolytes.size,
+        confirmed: filtered.filter(sl => sl.attendance_status === 'CONFIRMADO' || sl.attendance_status === 'REALIZADO').length,
+        pending: filtered.filter(sl => !sl.attendance_status || sl.attendance_status === 'PENDENTE').length,
+        swapsRequested: filtered.filter(sl => sl.attendance_status === 'SUBSTITUICAO_SOLICITADA').length,
+        unavailable: filtered.filter(sl => sl.attendance_status === 'RECUSADO').length,
+        swapsApproved: filtered.filter(sl => sl.attendance_status === 'SUBSTITUICAO_APROVADA' || sl.attendance_status === 'SUBSTITUIDO').length
+      };
+
+      return jsonResp({
+        ok: true,
+        month,
+        year,
+        scheduleStatus: sc ? sc.status : null,
+        indicators,
+        celebrations: celebrationsList,
+        items: filtered.map(sl => ({
+          id: sl.id,
+          date: sl.date,
+          time: sl.raw_time || sl.time,
+          celebration_title: sl.celebration_title,
+          community_name: sl.community_name,
+          role_name: sl.function_label || sl.role_name,
+          acolyte_id: sl.acolyte_id,
+          acolyte_name: sl.acolyte_name,
+          attendance_status: sl.attendance_status || 'PENDENTE',
+          decline_reason: sl.decline_reason || '',
+          confirmed_at: sl.confirmed_at || null,
+          declined_at: sl.declined_at || null
+        }))
+      });
     }
 
     if (method === 'GET' && path === '/api/sync/status') {
@@ -2462,64 +2828,108 @@
       });
     }
 
-    // 2. AUTH / SESSION SWITCH & SECURE LOGOUT
-    if (method === 'POST' && path === '/api/auth/logout') {
-      const clearDeviceData = !!body.clearDeviceData;
-      if (clearDeviceData) {
-        try {
-          localStorage.removeItem(STORAGE_KEY);
-          localStorage.removeItem(LEGACY_KEY);
-          localStorage.removeItem(SESSION_KEY);
-          sessionStorage.clear();
-        } catch (e) {}
-        await idbClearAllAndDelete();
-        MEM_DB = null;
-        return jsonResp({ ok: true, cleared: true, message: 'Sessão encerrada e dados locais removidos com segurança deste aparelho.' });
-      }
-      const firstAc = (db.acolytes && db.acolytes[0]) || { id: 1, full_name: 'Coroinha' };
-      const lockedSession = {
-        profile: 'COROINHA',
-        userId: (db.users[0] && db.users[0].id) || 1,
-        acolyteId: firstAc.id,
-        actorName: firstAc.full_name || 'Coroinha'
-      };
-      addAudit(db, actorName, actorProfile, 'LOGOUT_SEGURO', `Encerrou sessão privilegiada (${actorProfile}) com segurança.`);
-      saveSession(lockedSession, db);
-      saveDB(db);
-      return jsonResp({ ok: true, cleared: false, session: lockedSession, message: 'Logout seguro realizado. As escalas offline permanecem salvas.' });
-    }
-
+    // 2. AUTH / ADMIN-ONLY SESSION SWITCH (BLOCKED FOR COROINHA!)
     if (method === 'POST' && path === '/api/auth/switch') {
+      if (session.profile === 'COROINHA') {
+        return jsonResp({ error: 'Acesso negado: o coroinha não pode trocar de perfil ou visualizar contas de terceiros. Utilize "Sair" para trocar de usuário.' }, 403);
+      }
       const targetProfile = body.profile;
       if (!['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'].includes(targetProfile)) {
         return jsonResp({ error: 'Perfil inválido.' }, 400);
       }
-      // Enforce hashed PIN when escalating to ADMINISTRADOR or COORDENADOR if lock is active (even offline)
       if (db.security && db.security.requireAdminPin && session.profile !== 'ADMINISTRADOR' && (targetProfile === 'ADMINISTRADOR' || targetProfile === 'COORDENADOR')) {
         if (!verifyAdminPin(db.security, body.pin)) {
           return jsonResp({ error: 'PIN de segurança incorreto. Solicite autorização ao Administrador.' }, 403);
         }
       }
-      let nextUser = db.users.find(u => u.id === Number(body.userId) && u.active);
+      let nextUser = db.users.find(u => u.id === Number(body.userId) && u.active !== false);
       if (!nextUser && targetProfile !== 'COROINHA') {
-        nextUser = db.users.find(u => u.profile === targetProfile && u.active) || db.users[0];
+        nextUser = db.users.find(u => u.profile === targetProfile && u.active !== false) || db.users[0];
       }
       const targetAcId = Number(body.acolyteId) || session.acolyteId || ((db.acolytes[0] && db.acolytes[0].id) || 1);
       const targetAc = db.acolytes.find(a => a.id === targetAcId) || db.acolytes[0];
 
       const nextSession = {
+        authenticated: true,
         profile: targetProfile,
         userId: nextUser ? nextUser.id : session.userId,
+        uid: nextUser ? (nextUser.uid || '') : '',
+        username: nextUser ? nextUser.username : (targetProfile === 'COROINHA' ? makeUsernameSlug(targetAc && targetAc.full_name, targetAc && targetAc.id) : session.username),
         acolyteId: targetAc ? targetAc.id : targetAcId,
+        acolyteUid: targetAc ? (targetAc.acolyte_uid || makeAcolyteUid(targetAc.id)) : '',
         actorName: targetProfile === 'COROINHA'
           ? (targetAc ? targetAc.full_name : 'Coroinha')
           : (nextUser ? nextUser.name : (targetProfile === 'ADMINISTRADOR' ? 'Administrador Geral' : 'Coordenador Pastoral'))
       };
       saveSession(nextSession, db);
+      if (targetProfile === 'COROINHA') await persistCoroinhaScopedVault(db, nextSession);
       return jsonResp({ ok: true, session: nextSession });
     }
 
-    // 3. USERS & PERMISSIONS (ADMIN ONLY)
+    // 3. USERS & INDIVIDUAL COROINHA ACCESS MANAGEMENT (ADMIN ONLY)
+    if (path === '/api/users/provision-acolyte' && method === 'POST') {
+      const perm = checkPermission(db, session, 'MANAGE_USERS');
+      if (!perm.ok) return jsonResp({ error: perm.error }, 403);
+      const acId = Number(body.acolyte_id);
+      const ac = db.acolytes.find(a => Number(a.id) === acId);
+      if (!ac) return jsonResp({ error: 'Coroinha não encontrado.' }, 404);
+      if (!ac.acolyte_uid) ac.acolyte_uid = makeAcolyteUid(ac.id);
+
+      const desiredUser = String(body.username || makeUsernameSlug(ac.full_name, ac.id)).trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      const rawPassword = String(body.password || '').trim() || `dmd${String(ac.id).padStart(4, '0')}`;
+      if (rawPassword.length < 4) return jsonResp({ error: 'A senha individual deve ter pelo menos 4 caracteres.' }, 400);
+
+      let existing = db.users.find(u => u.profile === 'COROINHA' && Number(u.acolyte_id) === ac.id);
+      const conflict = db.users.find(u => normalizeText(u.username) === normalizeText(desiredUser) && (!existing || u.id !== existing.id));
+      if (conflict) return jsonResp({ error: `O usuário "${desiredUser}" já está em uso por outro cadastro.` }, 409);
+
+      if (existing) {
+        existing.username = desiredUser;
+        existing.name = ac.full_name;
+        existing.acolyte_uid = ac.acolyte_uid;
+        existing.passwordHash = hashUserPassword(desiredUser, rawPassword);
+        existing.active = body.active !== false;
+        existing.updated_at = nowTimestamp();
+        addAudit(db, actorName, actorProfile, 'REDEFINICAO_ACESSO_COROINHA', `Redefiniu acesso individual de ${ac.full_name} (${ac.acolyte_uid} • login "${desiredUser}").`);
+      } else {
+        const nid = nextId(db.users);
+        existing = {
+          id: nid,
+          uid: `DMD-USR-${String(nid).padStart(4, '0')}`,
+          name: ac.full_name,
+          username: desiredUser,
+          profile: 'COROINHA',
+          acolyte_id: ac.id,
+          acolyte_uid: ac.acolyte_uid,
+          passwordHash: hashUserPassword(desiredUser, rawPassword),
+          active: true,
+          parish_ids: ac.allowed_parish_ids || [],
+          notes: `Acesso individual vinculado ao cadastro ${ac.acolyte_uid}.`,
+          created_at: nowTimestamp()
+        };
+        db.users.push(existing);
+        addAudit(db, actorName, actorProfile, 'CADASTRO_ACESSO_COROINHA', `Criou acesso individual para ${ac.full_name} (${ac.acolyte_uid} • login "${desiredUser}").`);
+      }
+      saveDB(db);
+      return jsonResp({ ok: true, user: sanitizeUserPublic(existing, true), generatedPassword: rawPassword });
+    }
+
+    const resetPwdMatch = path.match(/^\/api\/users\/(\d+)\/reset-password$/);
+    if (resetPwdMatch && method === 'POST') {
+      const perm = checkPermission(db, session, 'MANAGE_USERS');
+      if (!perm.ok) return jsonResp({ error: perm.error }, 403);
+      const uidNum = Number(resetPwdMatch[1]);
+      const user = db.users.find(u => Number(u.id) === uidNum);
+      if (!user) return jsonResp({ error: 'Usuário não encontrado.' }, 404);
+      const rawPassword = String(body.password || '').trim();
+      if (rawPassword.length < 4) return jsonResp({ error: 'Informe uma nova senha com pelo menos 4 caracteres.' }, 400);
+      user.passwordHash = hashUserPassword(user.username, rawPassword);
+      user.updated_at = nowTimestamp();
+      addAudit(db, actorName, actorProfile, 'REDEFINICAO_SENHA', `Redefiniu senha do usuário "${user.username}" (${user.profile}).`);
+      saveDB(db);
+      return jsonResp({ ok: true, user: sanitizeUserPublic(user, true), message: `Senha de "${user.username}" redefinida com sucesso (protegida por SHA-256).` });
+    }
+
     if (path === '/api/users' && method === 'POST') {
       const perm = checkPermission(db, session, 'MANAGE_USERS');
       if (!perm.ok) return jsonResp({ error: perm.error }, 403);
@@ -2529,20 +2939,31 @@
       if (db.users.some(u => normalizeText(u.username) === normalizeText(username))) {
         return jsonResp({ error: `Já existe um usuário com o login "${username}".` }, 409);
       }
+      const profile = ['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'].includes(body.profile) ? body.profile : 'COORDENADOR';
+      const acolyteId = profile === 'COROINHA' ? (Number(body.acolyte_id) || null) : null;
+      if (profile === 'COROINHA' && !acolyteId) {
+        return jsonResp({ error: 'Selecione o cadastro do coroinha para vincular o acesso individual.' }, 400);
+      }
+      const rawPwd = String(body.password || '').trim() || (profile === 'COROINHA' ? 'dmd2026' : 'coord2026');
+      const nid = nextId(db.users);
       const user = {
-        id: nextId(db.users),
+        id: nid,
+        uid: `DMD-USR-${String(nid).padStart(4, '0')}`,
         name,
         username,
-        profile: ['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'].includes(body.profile) ? body.profile : 'COORDENADOR',
+        profile,
+        acolyte_id: acolyteId,
+        acolyte_uid: acolyteId ? makeAcolyteUid(acolyteId) : null,
+        passwordHash: hashUserPassword(username, rawPwd),
         active: body.active !== false,
         parish_ids: Array.isArray(body.parish_ids) ? body.parish_ids.map(Number) : [],
         notes: String(body.notes || '').trim(),
         created_at: nowTimestamp()
       };
       db.users.push(user);
-      addAudit(db, actorName, actorProfile, 'CADASTRO_USUARIO', `Cadastrou usuário "${user.name}" (${user.profile}).`);
+      addAudit(db, actorName, actorProfile, 'CADASTRO_USUARIO', `Cadastrou usuário "${user.name}" (${user.profile} • ${user.username}).`);
       saveDB(db);
-      return jsonResp({ ok: true, user });
+      return jsonResp({ ok: true, user: sanitizeUserPublic(user, true) });
     }
 
     let m;
@@ -2564,18 +2985,26 @@
         if (db.users[idx].profile === 'ADMINISTRADOR' && (body.profile !== 'ADMINISTRADOR' || body.active === false) && activeAdmins === 0) {
           return jsonResp({ error: 'Não é possível desativar ou rebaixar o único Administrador ativo do sistema.' }, 400);
         }
+        const nextProfile = body.profile || db.users[idx].profile;
+        const nextAcId = nextProfile === 'COROINHA' ? (Number(body.acolyte_id) || db.users[idx].acolyte_id || null) : null;
+        const nextPwd = String(body.password || '').trim();
+        const prevUser = db.users[idx];
         db.users[idx] = {
-          ...db.users[idx],
+          ...prevUser,
           name,
           username,
-          profile: body.profile || db.users[idx].profile,
+          profile: nextProfile,
+          acolyte_id: nextAcId,
+          acolyte_uid: nextAcId ? makeAcolyteUid(nextAcId) : null,
+          passwordHash: nextPwd ? hashUserPassword(username, nextPwd) : prevUser.passwordHash,
           active: body.active !== false,
-          parish_ids: Array.isArray(body.parish_ids) ? body.parish_ids.map(Number) : db.users[idx].parish_ids,
-          notes: String(body.notes || '').trim()
+          parish_ids: Array.isArray(body.parish_ids) ? body.parish_ids.map(Number) : prevUser.parish_ids,
+          notes: String(body.notes || '').trim(),
+          updated_at: nowTimestamp()
         };
         addAudit(db, actorName, actorProfile, 'EDICAO_USUARIO', `Atualizou usuário "${name}" (${db.users[idx].profile}).`);
         saveDB(db);
-        return jsonResp({ ok: true, user: db.users[idx] });
+        return jsonResp({ ok: true, user: sanitizeUserPublic(db.users[idx], true) });
       }
       if (method === 'DELETE') {
         const target = db.users[idx];
@@ -3276,6 +3705,9 @@
       const idx = db.schedules.findIndex(s => s.id === sid);
       if (idx < 0) return jsonResp({ error: 'Escala não encontrada.' }, 404);
       if (method === 'GET') {
+        if (session.profile === 'COROINHA') {
+          return jsonResp({ error: 'Acesso negado: a escala geral é restrita à Coordenação. Acesse MINHAS ESCALAS.' }, 403);
+        }
         return jsonResp(db.schedules[idx]);
       }
       if (method === 'DELETE') {
@@ -3304,12 +3736,46 @@
       }
       sc.updated_at = nowTimestamp();
       addAudit(db, actorName, actorProfile, 'STATUS_ESCALA', `Alterou status de "${sc.title}" para ${sc.status}.`);
-      addNotification(db, {
-        title: `Escala ${sc.status}: ${sc.title}`,
-        message: `A escala foi atualizada para ${sc.status} por ${actorName}. Confira seus horários e confirme presença!`,
-        type: 'ESCALA',
-        target_role: 'TODOS'
-      });
+      if (sc.status === 'PUBLICADA') {
+        // Section 8: Automatically identify scheduled coroinhas and prepare INDIVIDUAL notifications (never send full schedule to all!)
+        const countsByAc = new Map();
+        for (const sl of (sc.slots || [])) {
+          if (!sl.acolyte_id || sl.is_notice_slot) continue;
+          const aid = Number(sl.acolyte_id);
+          countsByAc.set(aid, (countsByAc.get(aid) || 0) + 1);
+        }
+        for (const [aid, cnt] of countsByAc.entries()) {
+          const acObj = db.acolytes.find(a => Number(a.id) === aid);
+          const acName = (acObj && acObj.full_name) || 'Coroinha';
+          db.notifications.unshift({
+            id: nextId(db.notifications),
+            target_role: 'COROINHA_INDIVIDUAL',
+            target_acolyte_id: aid,
+            title: `Nova Escala Disponível — ${MONTH_NAMES[(sc.month || 1) - 1]}/${sc.year}`,
+            message: `Olá, ${acName}! Você tem ${cnt} celebração(ões) publicada(s) em ${MONTH_NAMES[(sc.month || 1) - 1]}/${sc.year}. Abra MINHAS ESCALAS para conferir e confirmar presença.`,
+            type: 'ESCALA',
+            action_tab: 'MY_SCHEDULE',
+            schedule_month: sc.month,
+            schedule_year: sc.year,
+            is_read: false,
+            created_at: nowTimestamp()
+          });
+        }
+        if (db.notifications.length > 400) db.notifications = db.notifications.slice(0, 400);
+        addNotification(db, {
+          title: `Escala Publicada: ${MONTH_NAMES[(sc.month || 1) - 1]}/${sc.year}`,
+          message: `Publicada por ${actorName}. ${countsByAc.size} notificação(ões) individual(is) gerada(s) somente para os coroinhas escalados.`,
+          type: 'ESCALA',
+          target_role: 'COORDENACAO'
+        });
+      } else {
+        addNotification(db, {
+          title: `Escala ${sc.status}: ${sc.title}`,
+          message: `Status da escala alterado para ${sc.status} por ${actorName}.`,
+          type: 'ESCALA',
+          target_role: 'COORDENACAO'
+        });
+      }
       saveDB(db);
       return jsonResp({ ok: true, schedule: sc });
     }
@@ -3413,6 +3879,9 @@
 
     // 10. SCHEDULE SLOTS CANDIDATES, UPDATE, DELETE
     if ((m = path.match(/^\/api\/schedule-slots\/(\d+)\/candidates$/)) && method === 'GET') {
+      if (session.profile === 'COROINHA') {
+        return jsonResp({ error: 'Acesso negado: lista de candidatos é restrita à Coordenação.' }, 403);
+      }
       const slotId = Number(m[1]);
       let foundSchedule = null, foundSlot = null;
       for (const sc of db.schedules) {
@@ -3465,6 +3934,14 @@
           const brDate = String(slot.date || '').split('-').reverse().join('/');
           const detail = `Presença de ${slot.acolyte_name} confirmada por ${actorName} (${actorProfile}) em "${slot.celebration_title}" (${brDate} às ${slot.time}). Status: ${prevStatus} → CONFIRMADO.`;
           addAudit(db, actorName, actorProfile, 'CONFIRMACAO_PRESENCA', detail);
+          if (actorProfile === 'COROINHA') {
+            addNotification(db, {
+              title: `Presença Confirmada (${slot.acolyte_name})`,
+              message: `${slot.acolyte_name} confirmou presença em "${slot.celebration_title}" (${brDate} às ${slot.time}).`,
+              type: 'CONFIRMACAO',
+              target_role: 'COORDENACAO'
+            });
+          }
           saveDB(db);
           return jsonResp({ ok: true, slot, message: `Presença de ${slot.acolyte_name} confirmada!` });
         }
@@ -3565,11 +4042,15 @@
         if (sl) { foundSlot = sl; break; }
       }
       if (!foundSlot) return jsonResp({ error: 'Vaga da escala não encontrada.' }, 404);
-      const reqAcId = Number(body.requester_acolyte_id || foundSlot.acolyte_id);
+      const reqAcId = session.profile === 'COROINHA' ? Number(session.acolyteId) : Number(body.requester_acolyte_id || foundSlot.acolyte_id);
+      if (session.profile === 'COROINHA' && Number(foundSlot.acolyte_id) !== Number(session.acolyteId)) {
+        return jsonResp({ error: 'Acesso negado: você só pode solicitar substituição para suas próprias escalas.' }, 403);
+      }
       const perm = checkPermission(db, session, 'CREATE_SWAP', { acolyte_id: reqAcId });
       if (!perm.ok) return jsonResp({ error: perm.error }, 403);
       const reqAc = db.acolytes.find(a => a.id === reqAcId);
-      const targetAc = body.target_acolyte_id ? db.acolytes.find(a => a.id === Number(body.target_acolyte_id)) : null;
+      // Section 5: Coroinha NEVER chooses or alters another participant!
+      const targetAc = (session.profile === 'COROINHA') ? null : (body.target_acolyte_id ? db.acolytes.find(a => a.id === Number(body.target_acolyte_id)) : null);
 
       const sw = {
         id: nextId(db.swapRequests),
@@ -3723,8 +4204,11 @@
     }
 
 
-    // 14. COROINHA GLOBAL SCHEDULE SEARCH (ALL MONTHS)
+    // 14. COROINHA GLOBAL SCHEDULE SEARCH (COORD/ADMIN ONLY — BLOCKED FOR COROINHA!)
     if (path === '/api/coroinha-search' && method === 'GET') {
+      if (session.profile === 'COROINHA') {
+        return jsonResp({ error: 'Acesso negado: busca de escalas de outros coroinhas é restrita à Coordenação.' }, 403);
+      }
       const q = normalizeText(params.get('q') || '');
       const acIdParam = params.get('acolyteId') ? Number(params.get('acolyteId')) : null;
       const acObj = acIdParam ? db.acolytes.find(a => a.id === acIdParam) : null;
@@ -3769,7 +4253,7 @@
       return jsonResp({ ok: true, count: results.length, items: results });
     }
 
-    // 15. UPCOMING CELEBRATIONS ACROSS ALL SCHEDULES
+    // 15. UPCOMING CELEBRATIONS ACROSS ALL SCHEDULES (SCOPED FOR COROINHA!)
     if (path === '/api/upcoming' && method === 'GET') {
       const nowD = new Date();
       const todayStr = formatISO(nowD.getFullYear(), nowD.getMonth() + 1, nowD.getDate());
@@ -3777,8 +4261,10 @@
       const limit = Math.min(50, Math.max(1, Number(params.get('limit')) || 10));
       const occMap = new Map();
       for (const sc of db.schedules) {
+        if (session.profile === 'COROINHA' && sc.status !== 'PUBLICADA') continue;
         for (const sl of (sc.slots || [])) {
           if (String(sl.date) < fromDate) continue;
+          if (session.profile === 'COROINHA' && (sl.is_notice_slot || Number(sl.acolyte_id) !== Number(session.acolyteId))) continue;
           const key = `${sl.date}|${sl.time}|${sl.parish_id}|${sl.celebration_id}`;
           if (!occMap.has(key)) {
             occMap.set(key, {
@@ -3810,27 +4296,26 @@
       return jsonResp({ ok: true, fromDate, items: list });
     }
 
-    // 15B. MY SCHEDULE (UPCOMING + PENDING CONFIRMATIONS + PARTICIPATION HISTORY — 100% OFFLINE)
+    // 15B. MY SCHEDULE (MINHAS ESCALAS — STRICTLY BOUND BY UNIQUE INTERNAL ID, NEVER BY NAME ALONE!)
     if (path === '/api/my-schedule' && method === 'GET') {
       const requestedId = Number(params.get('acolyteId')) || Number(session.acolyteId) || ((db.acolytes[0] && db.acolytes[0].id) || 1);
+      // STRICT SERVER-SIDE CHECK: Coroinha CANNOT tamper ?acolyteId= to view another user!
+      if (session.profile === 'COROINHA' && params.get('acolyteId') && Number(params.get('acolyteId')) !== Number(session.acolyteId)) {
+        return jsonResp({ error: 'Acesso negado: você só pode consultar suas próprias escalas.' }, 403);
+      }
       const targetId = session.profile === 'COROINHA' ? Number(session.acolyteId) : requestedId;
       const ac = db.acolytes.find(a => Number(a.id) === targetId) || null;
       const nowD = new Date();
       const todayStr = formatISO(nowD.getFullYear(), nowD.getMonth() + 1, nowD.getDate());
 
-      const aliases = new Set();
-      if (ac) {
-        aliases.add(normalizeText(ac.full_name));
-        (ac.aliases || []).forEach(al => aliases.add(normalizeText(al)));
-      }
-
       const allSlots = [];
       for (const sc of (db.schedules || [])) {
+        // Coroinha only sees PUBLISHED schedules!
+        if (session.profile === 'COROINHA' && sc.status !== 'PUBLICADA') continue;
         for (const sl of (sc.slots || [])) {
           if (sl.is_notice_slot) continue;
-          const matchById = Number(sl.acolyte_id) === targetId;
-          const matchByAlias = !matchById && ac && sl.acolyte_name && aliases.has(normalizeText(sl.acolyte_name));
-          if (!matchById && !matchByAlias) continue;
+          // Match strictly by exclusive internal acolyte_id (never by name alone to prevent homonym collisions!)
+          if (Number(sl.acolyte_id) !== targetId) continue;
           const st = sl.attendance_status || 'PENDENTE';
           allSlots.push({
             id: sl.id,
@@ -3850,7 +4335,8 @@
             role_name: sl.role_name || 'Coroinha',
             function_label: sl.function_label || '',
             acolyte_id: sl.acolyte_id,
-            acolyte_name: sl.acolyte_name || (ac && ac.full_name) || '',
+            acolyte_uid: (ac && ac.acolyte_uid) || makeAcolyteUid(targetId),
+            acolyte_name: (ac && ac.full_name) || sl.acolyte_name || '',
             attendance_status: st,
             decline_reason: sl.decline_reason || '',
             confirmed_at: sl.confirmed_at || null,
@@ -3880,13 +4366,17 @@
         realized: allSlots.filter(s => s.attendance_status === 'REALIZADO').length,
         absences: allSlots.filter(s => s.attendance_status === 'FALTA').length
       };
-      const answered = stats.confirmed + stats.realized + stats.declined + stats.swapsApproved + stats.swapsRequested;
       stats.confirmationRate = allSlots.length > 0 ? Math.round(((stats.confirmed + stats.realized) / allSlots.length) * 100) : 100;
+
+      if (session.profile === 'COROINHA') {
+        await persistCoroinhaScopedVault(db, session);
+      }
 
       return jsonResp({
         ok: true,
         today: todayStr,
-        acolyte: ac ? { id: ac.id, full_name: ac.full_name, classification: ac.classification, home_parish_name: ac.home_parish_name } : null,
+        acolyte: ac ? { id: ac.id, acolyte_uid: ac.acolyte_uid || makeAcolyteUid(ac.id), full_name: ac.full_name, classification: ac.classification, home_parish_name: ac.home_parish_name } : null,
+        allSlots,
         upcoming,
         history,
         pendingConfirmations,
@@ -9456,14 +9946,54 @@ Error generating stack: `+a.message+`
   // =========================================================================
   // USERS & PERMISSIONS ADMINISTRATION STAGE
   // =========================================================================
-  function UsersPermissionsStage({ users, permissions, security, parishes, userProfile, onRefresh, onResetDemo, showToast }) {
+  function UsersPermissionsStage({ users, acolytes, permissions, security, parishes, userProfile, onRefresh, onResetDemo, showToast }) {
     const isAdmin = userProfile === 'ADMINISTRADOR';
     const [modalOpen, setModalOpen] = R.useState(false);
     const [editingUser, setEditingUser] = R.useState(null);
-    const [uForm, setUForm] = R.useState({ name: '', username: '', profile: 'COORDENADOR', active: true, notes: '' });
+    const [uForm, setUForm] = R.useState({ name: '', username: '', profile: 'COORDENADOR', acolyte_id: '', password: '', active: true, notes: '' });
     const [coordPerms, setCoordPerms] = R.useState(() => ({ ...(permissions && permissions.coordinator) }));
     const [requirePin, setRequirePin] = R.useState(!!(security && security.requireAdminPin));
     const [newPin, setNewPin] = R.useState('');
+    const [acQuery, setAcQuery] = R.useState('');
+    const [lastCreds, setLastCreds] = R.useState(null);
+
+    const handleResetPassword = async (u) => {
+      const nextPwd = window.prompt(`Digite a nova senha individual para "${u.username}" (${u.name}) — mínimo 4 caracteres:`, '');
+      if (!nextPwd) return;
+      try {
+        const res = await apiRequest(`/api/users/${u.id}/reset-password`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: nextPwd })
+        });
+        setLastCreds({ name: u.name, username: u.username, password: nextPwd, uid: u.acolyte_uid || u.uid });
+        showToast('success', (res && res.message) || 'Senha redefinida!');
+        await onRefresh();
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    };
+
+    const handleProvisionCoroinha = async (ac) => {
+      const defaultUser = String(ac.full_name || 'coroinha').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 16) + '.' + ac.id;
+      const existing = (users || []).find(u => u.profile === 'COROINHA' && Number(u.acolyte_id) === Number(ac.id));
+      const uname = window.prompt(`Usuário individual para ${ac.full_name} (${ac.acolyte_uid || ('DMD-AC-' + String(ac.id).padStart(4, '0'))}):`, existing ? existing.username : defaultUser);
+      if (!uname) return;
+      const pwd = window.prompt(`Senha individual para "${uname}" (mínimo 4 caracteres):`, `dmd${String(ac.id).padStart(4, '0')}`);
+      if (!pwd) return;
+      try {
+        const res = await apiRequest('/api/users/provision-acolyte', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acolyte_id: ac.id, username: uname.trim(), password: pwd.trim() })
+        });
+        setLastCreds({ name: ac.full_name, username: res.user.username, password: res.generatedPassword, uid: res.user.acolyte_uid });
+        showToast('success', `Acesso individual salvo para ${ac.full_name}!`);
+        await onRefresh();
+      } catch (err) {
+        showToast('error', err.message);
+      }
+    };
 
     R.useEffect(() => {
       if (permissions && permissions.coordinator) setCoordPerms({ ...permissions.coordinator });
@@ -9516,13 +10046,13 @@ Error generating stack: `+a.message+`
 
     const openNewUser = () => {
       setEditingUser(null);
-      setUForm({ name: '', username: '', profile: 'COORDENADOR', active: true, notes: '' });
+      setUForm({ name: '', username: '', profile: 'COORDENADOR', acolyte_id: '', password: '', active: true, notes: '' });
       setModalOpen(true);
     };
 
     const openEditUser = (u) => {
       setEditingUser(u);
-      setUForm({ name: u.name, username: u.username, profile: u.profile, active: u.active !== false, notes: u.notes || '' });
+      setUForm({ name: u.name, username: u.username, profile: u.profile, acolyte_id: u.acolyte_id || '', password: '', active: u.active !== false, notes: u.notes || '' });
       setModalOpen(true);
     };
 
@@ -9600,9 +10130,10 @@ Error generating stack: `+a.message+`
                     h('span', { className: `px-2 py-0.5 rounded-full text-[10px] font-bold ${u.profile === 'ADMINISTRADOR' ? 'bg-indigo-100 text-indigo-800' : u.profile === 'COORDENADOR' ? 'bg-purple-100 text-purple-800' : 'bg-amber-100 text-amber-900'}` }, u.profile),
                     h('span', { className: `px-1.5 py-0.5 rounded text-[10px] font-bold ${u.active !== false ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}` }, u.active !== false ? 'Ativo' : 'Inativo')
                   ),
-                  h('div', { className: 'text-slate-500 mt-0.5' }, `Login: ${u.username}${u.notes ? ` • ${u.notes}` : ''}`)
+                  h('div', { className: 'text-slate-500 mt-0.5' }, `Login: ${u.username}${u.acolyte_uid ? ` • ID: ${u.acolyte_uid}` : ''}${u.notes ? ` • ${u.notes}` : ''}`)
                 ),
                 isAdmin && h('div', { className: 'flex items-center gap-1 shrink-0' },
+                  h('button', { onClick: () => handleResetPassword(u), className: 'p-1.5 text-slate-400 hover:text-amber-600 rounded-lg', title: 'Redefinir senha' }, h(IcKey, { className: 'w-4 h-4' })),
                   h('button', { onClick: () => openEditUser(u), className: 'p-1.5 text-slate-400 hover:text-indigo-600 rounded-lg', title: 'Editar' }, h(Br, { className: 'w-4 h-4' })),
                   h('button', { onClick: () => deleteUser(u), className: 'p-1.5 text-slate-400 hover:text-rose-600 rounded-lg', title: 'Excluir' }, h(Pn, { className: 'w-4 h-4' }))
                 )
@@ -9654,6 +10185,56 @@ Error generating stack: `+a.message+`
         )
       ),
 
+      // Individual Coroinha Accounts Provisioning Panel (Section 2)
+      isAdmin && h('div', { className: 'bg-white rounded-2xl border border-indigo-200 p-5 shadow-sm space-y-4 text-xs' },
+        h('div', { className: 'flex flex-wrap items-center justify-between gap-3' },
+          h('div', null,
+            h('h3', { className: 'text-base font-extrabold text-slate-900 flex items-center gap-2' }, h(IcKey, { className: 'w-5 h-5 text-indigo-600' }), 'Acessos Individuais dos Coroinhas (MINHAS ESCALAS)'),
+            h('p', { className: 'text-slate-500 mt-0.5' }, 'Crie ou redefina usuário e senha individuais vinculados ao ID exclusivo de cada coroinha (senhas gravadas em SHA-256).')
+          ),
+          h('input', {
+            type: 'text',
+            value: acQuery,
+            onChange: e => setAcQuery(e.target.value),
+            placeholder: 'Buscar coroinha por nome ou ID...',
+            className: 'px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs min-w-[220px]'
+          })
+        ),
+        lastCreds && h('div', { className: 'p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 flex flex-wrap items-center justify-between gap-2' },
+          h('div', null,
+            h('div', { className: 'font-extrabold text-emerald-900' }, `Credenciais geradas para ${lastCreds.name} (${lastCreds.uid || ''}):`),
+            h('div', { className: 'font-mono text-emerald-800 mt-0.5' }, `Usuário: ${lastCreds.username}  |  Senha: ${lastCreds.password}`)
+          ),
+          h('button', {
+            type: 'button',
+            onClick: () => { copyTextSafe(`Acesso Coroinhas DMD — MINHAS ESCALAS\nNome: ${lastCreds.name}\nUsuário: ${lastCreds.username}\nSenha: ${lastCreds.password}`); showToast('success', 'Credenciais copiadas!'); },
+            className: 'px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold'
+          }, 'Copiar Credenciais')
+        ),
+        h('div', { className: 'max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl' },
+          (acolytes || [])
+            .filter(ac => !acQuery.trim() || `${ac.full_name} ${ac.acolyte_uid || ''}`.toLowerCase().includes(acQuery.trim().toLowerCase()))
+            .slice(0, 40)
+            .map(ac => {
+              const linkedUser = (users || []).find(u => u.profile === 'COROINHA' && Number(u.acolyte_id) === Number(ac.id));
+              return h('div', { key: ac.id, className: 'px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2' },
+                h('div', null,
+                  h('span', { className: 'font-bold text-slate-900' }, ac.full_name),
+                  h('span', { className: 'ml-2 font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600' }, ac.acolyte_uid || `DMD-AC-${String(ac.id).padStart(4, '0')}`),
+                  linkedUser
+                    ? h('span', { className: 'ml-2 text-[11px] font-bold text-emerald-700' }, `Login: ${linkedUser.username}`)
+                    : h('span', { className: 'ml-2 text-[11px] text-slate-400' }, 'Sem acesso cadastrado')
+                ),
+                h('button', {
+                  type: 'button',
+                  onClick: () => handleProvisionCoroinha(ac),
+                  className: `px-3 py-1.5 rounded-lg font-bold ${linkedUser ? 'bg-amber-100 hover:bg-amber-200 text-amber-900' : 'bg-indigo-600 hover:bg-indigo-700 text-white'}`
+                }, linkedUser ? 'Redefinir Acesso' : 'Criar Acesso Individual')
+              );
+            })
+        )
+      ),
+
       // User Modal
       modalOpen && h('div', { className: 'fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4' },
         h('div', { className: 'bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl' },
@@ -9686,6 +10267,17 @@ Error generating stack: `+a.message+`
                   h('option', { value: '0' }, 'Inativo')
                 )
               )
+            ),
+            uForm.profile === 'COROINHA' && h('div', null,
+              h('label', { className: 'block font-bold text-slate-700 mb-1' }, 'Vincular ao Cadastro do Coroinha *'),
+              h('select', { required: true, value: uForm.acolyte_id || '', onChange: e => setUForm({ ...uForm, acolyte_id: Number(e.target.value) }), className: 'w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold' },
+                h('option', { value: '' }, 'Selecione o coroinha...'),
+                (acolytes || []).map(a => h('option', { key: a.id, value: a.id }, `${a.full_name} (${a.acolyte_uid || ('DMD-AC-' + String(a.id).padStart(4, '0'))})`))
+              )
+            ),
+            h('div', null,
+              h('label', { className: 'block font-bold text-slate-700 mb-1' }, editingUser ? 'Nova Senha Individual (opcional — deixe em branco para manter)' : 'Senha Individual *'),
+              h('input', { type: 'password', required: !editingUser, value: uForm.password || '', onChange: e => setUForm({ ...uForm, password: e.target.value }), placeholder: 'Mínimo 4 caracteres', className: 'w-full px-3 py-2 rounded-xl border border-slate-300 text-sm' })
             ),
             h('div', null,
               h('label', { className: 'block font-bold text-slate-700 mb-1' }, 'Observações'),
@@ -9883,41 +10475,244 @@ Error generating stack: `+a.message+`
   }
 
   // =========================================================================
-  // MINHA ESCALA, CONFIRMAÇÕES, HISTÓRICO & LEMBRETES LOCAIS (ETAPA 3)
+  // INDIVIDUAL LOGIN SCREEN (AUTHENTICATION GATE — PRIVACY FIRST)
   // =========================================================================
-  function MyScheduleStage({ acolytes, userProfile, selectedAcolyteId, onJumpToMonthDate, onGlobalRefresh, showToast }) {
+  function LoginScreen({ onLoggedIn, pwaState, onInstallApp, showToast }) {
+    const [username, setUsername] = R.useState('');
+    const [password, setPassword] = R.useState('');
+    const [busy, setBusy] = R.useState(false);
+    const [errMsg, setErrMsg] = R.useState('');
+
+    const handleSubmit = async (e) => {
+      e.preventDefault();
+      setErrMsg('');
+      setBusy(true);
+      try {
+        const res = await apiRequest('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: username.trim(), password })
+        });
+        if (res && res.session) {
+          showToast('success', `Bem-vindo(a), ${res.session.actorName}!`);
+          onLoggedIn(res.session);
+        }
+      } catch (err) {
+        setErrMsg(err.message || 'Usuário ou senha inválidos.');
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return h('div', { className: 'min-h-screen bg-gradient-to-br from-slate-950 via-indigo-950 to-purple-950 flex flex-col items-center justify-center p-4 text-slate-900' },
+      h('div', { className: 'w-full max-w-md bg-white rounded-3xl shadow-2xl border border-white/15 overflow-hidden' },
+        h('div', { className: 'bg-gradient-to-r from-indigo-900 via-indigo-800 to-purple-900 p-6 text-white text-center space-y-2' },
+          h('div', { className: 'w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-indigo-500 to-purple-600 border-2 border-amber-400/60 flex items-center justify-center shadow-lg' },
+            h(Ja, { className: 'w-7 h-7 text-white' })
+          ),
+          h('h1', { className: 'text-xl font-extrabold tracking-tight' }, 'Coroinhas DMD'),
+          h('p', { className: 'text-xs text-indigo-200' }, 'Acesso Individual — Escala Pastoral Inteligente'),
+          h('div', { className: 'pt-1 flex items-center justify-center gap-2' },
+            h('span', { className: `inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${pwaState.isOnline ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40' : 'bg-amber-500/20 text-amber-200 border-amber-400/40'}` },
+              h(pwaState.isOnline ? IcWifi : IcWifiOff, { className: 'w-3 h-3' }),
+              pwaState.isOnline ? 'ONLINE' : 'OFFLINE (Dados Locais)'
+            ),
+            !pwaState.isStandalone && h('button', {
+              type: 'button',
+              onClick: onInstallApp,
+              className: 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-white/15 hover:bg-white/25 text-white border border-white/25 transition'
+            }, h(IcInstall, { className: 'w-3 h-3' }), 'Instalar App')
+          )
+        ),
+        h('form', { onSubmit: handleSubmit, className: 'p-6 space-y-4 text-xs' },
+          h('div', { className: 'p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 leading-relaxed' },
+            h('div', { className: 'font-extrabold mb-0.5' }, '🔒 Acesso Privado e Protegido'),
+            'Cada coroinha visualiza exclusivamente suas próprias escalas em ',
+            h('strong', null, 'MINHAS ESCALAS'),
+            '. Informe seu usuário e senha individuais.'
+          ),
+          errMsg && h('div', { role: 'alert', className: 'p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-bold' }, errMsg),
+          h('div', null,
+            h('label', { className: 'block font-bold text-slate-700 mb-1' }, 'Usuário Individual'),
+            h('input', {
+              type: 'text',
+              required: true,
+              autoFocus: true,
+              autoComplete: 'username',
+              value: username,
+              onChange: e => setUsername(e.target.value),
+              placeholder: 'Ex: seu.usuario ou admin',
+              className: 'w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold focus:outline-none'
+            })
+          ),
+          h('div', null,
+            h('label', { className: 'block font-bold text-slate-700 mb-1' }, 'Senha'),
+            h('input', {
+              type: 'password',
+              required: true,
+              autoComplete: 'current-password',
+              value: password,
+              onChange: e => setPassword(e.target.value),
+              placeholder: 'Digite sua senha individual',
+              className: 'w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold focus:outline-none'
+            })
+          ),
+          h('button', {
+            type: 'submit',
+            disabled: busy,
+            className: 'w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-400 text-white font-extrabold text-sm shadow-lg transition'
+          }, busy ? 'Verificando acesso...' : 'Entrar'),
+          h('p', { className: 'text-[11px] text-slate-500 text-center leading-relaxed pt-1' },
+            'Esqueceu sua senha ou ainda não tem acesso? Solicite ao Coordenador ou Administrador da Pastoral DMD.'
+          )
+        )
+      )
+    );
+  }
+
+  // =========================================================================
+  // COORDINATOR CONFIRMATIONS DASHBOARD PANEL (SECTION 6)
+  // =========================================================================
+  function CoordinatorConfirmationsPanel({ selectedMonth, selectedYear, acolytes, onRefreshTrigger }) {
+    const [data, setData] = R.useState(null);
+    const [celFilter, setCelFilter] = R.useState('ALL');
+    const [acFilter, setAcFilter] = R.useState('');
+    const [expanded, setExpanded] = R.useState(false);
+
+    const loadStats = R.useCallback(async () => {
+      try {
+        const qs = new URLSearchParams({ month: String(selectedMonth), year: String(selectedYear) });
+        if (celFilter && celFilter !== 'ALL') qs.set('celebration', celFilter);
+        if (acFilter) qs.set('acolyteId', String(acFilter));
+        const res = await apiRequest(`/api/coordinator/confirmations?${qs.toString()}`);
+        setData(res);
+      } catch (e) {}
+    }, [selectedMonth, selectedYear, celFilter, acFilter]);
+
+    R.useEffect(() => { setCelFilter('ALL'); }, [selectedMonth, selectedYear]);
+    R.useEffect(() => { loadStats(); }, [loadStats, onRefreshTrigger]);
+
+    const ind = (data && data.indicators) || { totalScheduledSlots: 0, totalUniqueAcolytes: 0, confirmed: 0, pending: 0, swapsRequested: 0, unavailable: 0 };
+    const items = (data && data.items) || [];
+    const cels = (data && data.celebrations) || [];
+
+    const ST_LABEL = {
+      PENDENTE: { label: 'Pendente', cls: 'bg-amber-100 text-amber-800' },
+      CONFIRMADO: { label: 'Confirmado', cls: 'bg-emerald-100 text-emerald-800' },
+      RECUSADO: { label: 'Não comparecerá', cls: 'bg-rose-100 text-rose-800' },
+      SUBSTITUICAO_SOLICITADA: { label: 'Subst. solicitada', cls: 'bg-purple-100 text-purple-800' },
+      SUBSTITUICAO_APROVADA: { label: 'Subst. aprovada', cls: 'bg-sky-100 text-sky-800' },
+      SUBSTITUIDO: { label: 'Subst. aprovada', cls: 'bg-sky-100 text-sky-800' },
+      REALIZADO: { label: 'Realizado', cls: 'bg-teal-100 text-teal-800' }
+    };
+
+    return h('div', { className: 'bg-white rounded-2xl border border-indigo-200 shadow-sm p-5 space-y-4' },
+      h('div', { className: 'flex flex-wrap items-center justify-between gap-3' },
+        h('div', null,
+          h('h3', { className: 'text-base font-extrabold text-slate-900' }, `Painel da Coordenação — Confirmações de ${MONTHS[selectedMonth - 1]}/${selectedYear}`),
+          h('p', { className: 'text-xs text-slate-500 mt-0.5' }, 'Acompanhamento em tempo real das confirmações, substituições e indisponibilidades individuais.')
+        ),
+        h('div', { className: 'flex flex-wrap items-center gap-2 text-xs' },
+          h('select', {
+            value: celFilter,
+            onChange: e => setCelFilter(e.target.value),
+            'aria-label': 'Filtrar indicadores por celebração',
+            className: 'px-3 py-1.5 rounded-xl border border-slate-300 bg-white font-semibold max-w-[230px]'
+          },
+            h('option', { value: 'ALL' }, 'Todas as celebrações'),
+            cels.map(c => h('option', { key: c.key, value: c.key }, c.label))
+          ),
+          h('select', {
+            value: acFilter,
+            onChange: e => setAcFilter(e.target.value),
+            'aria-label': 'Filtrar indicadores por coroinha',
+            className: 'px-3 py-1.5 rounded-xl border border-slate-300 bg-white font-semibold max-w-[190px]'
+          },
+            h('option', { value: '' }, 'Todos os coroinhas'),
+            (acolytes || []).map(a => h('option', { key: a.id, value: a.id }, a.full_name))
+          )
+        )
+      ),
+      h('div', { className: 'grid grid-cols-2 sm:grid-cols-5 gap-3 text-center' },
+        [
+          { label: 'Coroinhas Escalados', value: ind.totalUniqueAcolytes, sub: `${ind.totalScheduledSlots} escala(s)`, cls: 'bg-indigo-50 border-indigo-200 text-indigo-900' },
+          { label: 'Confirmações Recebidas', value: ind.confirmed, sub: 'Confirmado', cls: 'bg-emerald-50 border-emerald-200 text-emerald-900' },
+          { label: 'Confirmações Pendentes', value: ind.pending, sub: 'Aguardando', cls: 'bg-amber-50 border-amber-200 text-amber-900' },
+          { label: 'Solicit. Substituição', value: ind.swapsRequested, sub: 'Troca pedida', cls: 'bg-purple-50 border-purple-200 text-purple-900' },
+          { label: 'Indisponibilidade', value: ind.unavailable, sub: 'Não comparecerá', cls: 'bg-rose-50 border-rose-200 text-rose-900' }
+        ].map(card =>
+          h('div', { key: card.label, className: `rounded-2xl border p-3 ${card.cls}` },
+            h('div', { className: 'text-2xl font-extrabold' }, card.value),
+            h('div', { className: 'text-[11px] font-bold mt-0.5' }, card.label),
+            h('div', { className: 'text-[10px] opacity-75' }, card.sub)
+          )
+        )
+      ),
+      items.length > 0 && h('div', { className: 'border-t border-slate-100 pt-3' },
+        h('button', {
+          type: 'button',
+          onClick: () => setExpanded(v => !v),
+          className: 'text-xs font-extrabold text-indigo-700 hover:underline'
+        }, expanded ? 'Ocultar lista detalhada ▲' : `Ver lista detalhada de confirmações (${items.length}) ▼`),
+        expanded && h('div', { className: 'mt-3 max-h-72 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl' },
+          items.map(it => {
+            const st = ST_LABEL[it.attendance_status] || ST_LABEL.PENDENTE;
+            return h('div', { key: it.id, className: 'px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs' },
+              h('div', null,
+                h('span', { className: 'font-extrabold text-slate-900' }, it.acolyte_name),
+                h('span', { className: 'text-slate-500 ml-1.5' }, `• ${fmtDate(it.date)} ${it.time} (${it.community_name}) — ${it.role_name}`),
+                it.decline_reason && h('div', { className: 'text-[11px] text-rose-700 font-semibold mt-0.5' }, `Motivo: ${it.decline_reason}`)
+              ),
+              h('span', { className: `px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${st.cls}` }, st.label)
+            );
+          })
+        )
+      )
+    );
+  }
+
+  // =========================================================================
+  // MINHAS ESCALAS — ÁREA INDIVIDUAL DO COROINHA (LISTA + CALENDÁRIO MENSAL)
+  // =========================================================================
+  function MyScheduleStage({ acolytes, userProfile, selectedAcolyteId, notifications, onMarkNotifRead, onJumpToMonthDate, onGlobalRefresh, showToast }) {
+    const nowD = new Date();
     const [targetAcId, setTargetAcId] = R.useState(() => selectedAcolyteId || ((acolytes[0] && acolytes[0].id) || 1));
     const [data, setData] = R.useState(null);
     const [busyId, setBusyId] = R.useState(null);
     const [filterStatus, setFilterStatus] = R.useState('ALL');
+    const [viewMode, setViewMode] = R.useState('LIST'); // 'LIST' | 'CALENDAR'
+    const [calMonth, setCalMonth] = R.useState(() => nowD.getMonth() + 1);
+    const [calYear, setCalYear] = R.useState(() => nowD.getFullYear());
     const [showHistory, setShowHistory] = R.useState(false);
     const [notifPerm, setNotifPerm] = R.useState(() => (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'));
 
-    const effectiveAcId = userProfile === 'COROINHA' ? selectedAcolyteId : targetAcId;
+    const isCoroinha = userProfile === 'COROINHA';
+    const effectiveAcId = isCoroinha ? selectedAcolyteId : targetAcId;
 
     const STATUS_META = {
       PENDENTE: { label: 'Pendente de confirmação', cls: 'bg-amber-100 text-amber-900 border-amber-300' },
-      CONFIRMADO: { label: 'Confirmado', cls: 'bg-emerald-100 text-emerald-900 border-emerald-300' },
-      RECUSADO: { label: 'Recusado', cls: 'bg-rose-100 text-rose-900 border-rose-300' },
+      CONFIRMADO: { label: 'Presença confirmada', cls: 'bg-emerald-100 text-emerald-900 border-emerald-300' },
+      RECUSADO: { label: 'Não poderei comparecer', cls: 'bg-rose-100 text-rose-900 border-rose-300' },
       SUBSTITUICAO_SOLICITADA: { label: 'Substituição solicitada', cls: 'bg-purple-100 text-purple-900 border-purple-300' },
       SUBSTITUICAO_APROVADA: { label: 'Substituição aprovada', cls: 'bg-sky-100 text-sky-900 border-sky-300' },
       SUBSTITUIDO: { label: 'Substituição aprovada', cls: 'bg-sky-100 text-sky-900 border-sky-300' },
-      REALIZADO: { label: 'Realizado', cls: 'bg-teal-100 text-teal-900 border-teal-300' },
-      FALTA: { label: 'Falta', cls: 'bg-rose-100 text-rose-900 border-rose-300' }
+      REALIZADO: { label: 'Participação realizada', cls: 'bg-teal-100 text-teal-900 border-teal-300' },
+      FALTA: { label: 'Ausência registrada', cls: 'bg-rose-100 text-rose-900 border-rose-300' }
     };
 
     const loadMine = R.useCallback(async () => {
       try {
-        const res = await apiRequest(`/api/my-schedule?acolyteId=${effectiveAcId}`);
+        const url = isCoroinha ? '/api/my-schedule' : `/api/my-schedule?acolyteId=${effectiveAcId}`;
+        const res = await apiRequest(url);
         setData(res);
       } catch (err) {
-        showToast('error', `Erro ao carregar Minha Escala: ${err.message}`);
+        showToast('error', `Erro ao carregar Minhas Escalas: ${err.message}`);
       }
-    }, [effectiveAcId, showToast]);
+    }, [effectiveAcId, isCoroinha, showToast]);
 
     R.useEffect(() => {
-      if (userProfile === 'COROINHA' && selectedAcolyteId) setTargetAcId(selectedAcolyteId);
-    }, [userProfile, selectedAcolyteId]);
+      if (isCoroinha && selectedAcolyteId) setTargetAcId(selectedAcolyteId);
+    }, [isCoroinha, selectedAcolyteId]);
 
     R.useEffect(() => { loadMine(); }, [loadMine]);
 
@@ -9940,7 +10735,7 @@ Error generating stack: `+a.message+`
     };
 
     const handleDecline = async (sl) => {
-      const reason = window.prompt(`Informe o motivo da recusa para "${sl.celebration_title}" (${fmtDate(sl.date)} às ${sl.time}):`, 'Imprevisto familiar / compromisso escolar');
+      const reason = window.prompt(`Informe o motivo por não poder comparecer em "${sl.celebration_title}" (${fmtDate(sl.date)} às ${sl.time}):`, 'Imprevisto familiar / compromisso escolar');
       if (reason === null) return;
       setBusyId(sl.id);
       try {
@@ -9949,7 +10744,7 @@ Error generating stack: `+a.message+`
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ acolyte_id: sl.acolyte_id, role_id: sl.role_id, attendance_status: 'RECUSADO', reason })
         });
-        showToast('warning', (res && res.message) || 'Escala recusada.');
+        showToast('warning', (res && res.message) || 'Indisponibilidade registrada. A coordenação foi avisada.');
         await loadMine();
         if (onGlobalRefresh) await onGlobalRefresh();
       } catch (err) {
@@ -9960,16 +10755,16 @@ Error generating stack: `+a.message+`
     };
 
     const handleRequestSwap = async (sl) => {
-      const reason = window.prompt(`Motivo da solicitação de substituição (${fmtDate(sl.date)} às ${sl.time}):`, 'Preciso de substituição nesta celebração');
+      const reason = window.prompt(`Motivo da solicitação de substituição (${fmtDate(sl.date)} às ${sl.time}):`, 'Solicito substituição nesta celebração');
       if (reason === null) return;
       setBusyId(sl.id);
       try {
         await apiRequest('/api/swaps', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ schedule_slot_id: sl.id, requester_acolyte_id: sl.acolyte_id, reason })
+          body: JSON.stringify({ schedule_slot_id: sl.id, reason })
         });
-        showToast('info', 'Substituição solicitada! A coordenação foi notificada.');
+        showToast('info', 'Substituição solicitada! A coordenação providenciará a troca.');
         await loadMine();
         if (onGlobalRefresh) await onGlobalRefresh();
       } catch (err) {
@@ -9981,7 +10776,7 @@ Error generating stack: `+a.message+`
 
     const handleEnableReminders = async () => {
       if (typeof Notification === 'undefined') {
-        showToast('info', 'Este navegador não suporta notificações do sistema; os lembretes aparecerão diretamente no painel.');
+        showToast('info', 'Este navegador não suporta notificações nativas; os lembretes aparecem nesta tela.');
         return;
       }
       try {
@@ -9991,50 +10786,101 @@ Error generating stack: `+a.message+`
           const pend = (data && data.pendingConfirmations) || [];
           const next = (data && data.upcoming && data.upcoming[0]) || null;
           const bodyText = pend.length > 0
-            ? `Você tem ${pend.length} escala(s) pendente(s) de confirmação.`
+            ? `Você tem ${pend.length} celebração(ões) aguardando confirmação em MINHAS ESCALAS.`
             : next
               ? `Próxima celebração: ${next.celebration_title} em ${fmtDate(next.date)} às ${next.time}.`
-              : 'Lembretes ativados para suas próximas celebrações DMD!';
-          new Notification('Coroinhas DMD — Lembrete Pastoral', { body: bodyText, icon: './icons/icon-192.png' });
-          showToast('success', 'Lembretes ativados com sucesso neste dispositivo!');
+              : 'Lembretes ativados para suas celebrações!';
+          new Notification('Coroinhas DMD — Minhas Escalas', { body: bodyText, icon: './icons/icon-192.png' });
+          showToast('success', 'Lembretes ativados neste aparelho!');
         } else {
-          showToast('warning', 'Permissão de notificação não concedida. Os avisos continuarão visíveis dentro do app.');
+          showToast('warning', 'Permissão de notificação não concedida.');
         }
       } catch (e) {
         showToast('info', 'Lembretes ativos dentro do aplicativo.');
       }
     };
 
+    const allSlots = (data && data.allSlots) || [];
     const upcoming = (data && data.upcoming) || [];
     const history = (data && data.history) || [];
     const pendingList = (data && data.pendingConfirmations) || [];
     const reminders48h = (data && data.reminders48h) || [];
     const stats = (data && data.stats) || { total: 0, upcoming: 0, history: 0, pending: 0, confirmed: 0, declined: 0, swapsRequested: 0, swapsApproved: 0, confirmationRate: 100 };
+    const unreadPersonalNotifs = (notifications || []).filter(n => !n.is_read);
 
     const filteredUpcoming = upcoming.filter(sl => filterStatus === 'ALL' || sl.attendance_status === filterStatus);
 
+    // Build personal monthly calendar map (ONLY this coroinha's slots!)
+    const calSlotsByDate = R.useMemo(() => {
+      const m = new Map();
+      const prefix = `${calYear}-${pad2(calMonth)}-`;
+      for (const sl of allSlots) {
+        if (!String(sl.date).startsWith(prefix)) continue;
+        if (!m.has(sl.date)) m.set(sl.date, []);
+        m.get(sl.date).push(sl);
+      }
+      return m;
+    }, [allSlots, calMonth, calYear]);
+
+    const changeCalMonth = (delta) => {
+      let nm = calMonth + delta, ny = calYear;
+      if (nm < 1) { nm = 12; ny--; }
+      if (nm > 12) { nm = 1; ny++; }
+      setCalMonth(nm);
+      setCalYear(ny);
+    };
+
+    const calTotalDays = ENG.daysInMonth(calYear, calMonth);
+    const calFirstDow = ENG.getDayOfWeekUTC(calYear, calMonth, 1);
+    const calCells = [];
+    for (let i = 0; i < calFirstDow; i++) calCells.push(null);
+    for (let d = 1; d <= calTotalDays; d++) calCells.push(d);
+    const todayIso = `${nowD.getFullYear()}-${pad2(nowD.getMonth() + 1)}-${pad2(nowD.getDate())}`;
+
     return h('div', { className: 'space-y-6' },
-      // Top Card: Minha Escala + Seletor + Lembretes
+      // Unread Individual Notifications Banner (Section 8)
+      isCoroinha && unreadPersonalNotifs.length > 0 && h('div', { className: 'bg-indigo-50 border border-indigo-200 rounded-2xl p-4 space-y-2' },
+        h('div', { className: 'flex items-center justify-between' },
+          h('span', { className: 'text-xs font-extrabold text-indigo-900 uppercase' }, `🔔 Novas Notificações Individuais (${unreadPersonalNotifs.length})`),
+          onMarkNotifRead && h('button', { type: 'button', onClick: () => onMarkNotifRead(null), className: 'text-xs font-bold text-indigo-700 hover:underline' }, 'Marcar todas como lidas')
+        ),
+        unreadPersonalNotifs.slice(0, 3).map(n =>
+          h('div', { key: n.id, className: 'bg-white rounded-xl p-3 border border-indigo-100 text-xs flex items-center justify-between gap-2' },
+            h('div', null,
+              h('div', { className: 'font-extrabold text-slate-900' }, n.title),
+              h('div', { className: 'text-slate-600 mt-0.5' }, n.message)
+            ),
+            n.schedule_month && n.schedule_year && h('button', {
+              type: 'button',
+              onClick: () => { setCalMonth(n.schedule_month); setCalYear(n.schedule_year); setViewMode('CALENDAR'); if (onMarkNotifRead) onMarkNotifRead(n.id); },
+              className: 'px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-bold shrink-0'
+            }, 'Abrir')
+          )
+        )
+      ),
+
+      // Top Card: MINHAS ESCALAS + Unique ID + View Toggle
       h('div', { className: 'bg-gradient-to-br from-indigo-950 via-indigo-900 to-purple-900 rounded-3xl p-5 sm:p-6 text-white shadow-xl space-y-4' },
         h('div', { className: 'flex flex-wrap items-center justify-between gap-3' },
           h('div', null,
-            h('div', { className: 'inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-xs font-bold text-amber-300 mb-2' },
-              'Minha Escala Individual • Disponível Offline'
+            h('div', { className: 'flex items-center gap-2 flex-wrap mb-2' },
+              h('span', { className: 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/15 text-xs font-extrabold text-amber-300' }, 'MINHAS ESCALAS • Acesso Individual'),
+              data && data.acolyte && data.acolyte.acolyte_uid && h('span', { className: 'px-2.5 py-1 rounded-full bg-slate-900/60 border border-white/15 text-[11px] font-mono font-bold text-indigo-200' }, `ID: ${data.acolyte.acolyte_uid}`)
             ),
             h('h2', { className: 'text-xl sm:text-2xl font-extrabold' },
               (data && data.acolyte && data.acolyte.full_name) || 'Coroinha'
             ),
             h('p', { className: 'text-xs sm:text-sm text-indigo-200 mt-0.5' },
               pendingList.length > 0
-                ? `Atenção: você tem ${pendingList.length} celebração(ões) aguardando confirmação de presença.`
-                : 'Todas as suas próximas celebrações estão acompanhadas e atualizadas.'
+                ? `Você possui ${pendingList.length} celebração(ões) pendente(s) de confirmação.`
+                : 'Todas as suas próximas celebrações estão acompanhadas. Nenhum dado de outros coroinhas é exibido aqui.'
             )
           ),
           h('div', { className: 'flex flex-wrap items-center gap-2' },
-            userProfile !== 'COROINHA' && h('select', {
+            !isCoroinha && h('select', {
               value: targetAcId,
               onChange: e => setTargetAcId(Number(e.target.value)),
-              'aria-label': 'Selecionar coroinha para consultar escala individual',
+              'aria-label': 'Selecionar coroinha para pré-visualizar Minhas Escalas',
               className: 'px-3 py-2 rounded-xl bg-white text-slate-900 text-xs font-extrabold max-w-[220px]'
             }, acolytes.map(a => h('option', { key: a.id, value: a.id }, a.full_name))),
             h('button', {
@@ -10045,18 +10891,16 @@ Error generating stack: `+a.message+`
           )
         ),
 
-        // 48h Reminder Strip
         reminders48h.length > 0 && h('div', { className: 'p-3 rounded-2xl bg-amber-400/20 border border-amber-300/40 text-xs text-amber-100 font-semibold' },
           `⏰ Lembrete próximo (48h): ${reminders48h[0].celebration_title} em ${fmtDate(reminders48h[0].date)} às ${reminders48h[0].raw_time || reminders48h[0].time} (${reminders48h[0].community_name}).`
         ),
 
-        // Participation Stats Strip
         h('div', { className: 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-center' },
           [
             { label: 'Próximas', val: stats.upcoming, cls: 'bg-white/10' },
             { label: 'Pendentes', val: pendingList.length, cls: pendingList.length > 0 ? 'bg-amber-400/25 border-amber-300/50' : 'bg-white/10' },
             { label: 'Confirmadas', val: stats.confirmed, cls: 'bg-emerald-400/20 border-emerald-300/30' },
-            { label: 'Recusadas', val: stats.declined, cls: 'bg-white/10' },
+            { label: 'Não comparecerá', val: stats.declined, cls: 'bg-white/10' },
             { label: 'Substituições', val: stats.swapsRequested + stats.swapsApproved, cls: 'bg-white/10' },
             { label: 'Histórico Total', val: stats.total, cls: 'bg-white/10' }
           ].map(k =>
@@ -10068,15 +10912,26 @@ Error generating stack: `+a.message+`
         )
       ),
 
-      // Filter by confirmation status
-      h('div', { className: 'flex flex-wrap items-center justify-between gap-2' },
-        h('h3', { className: 'text-base font-extrabold text-slate-900' }, `Próximas Celebrações (${filteredUpcoming.length})`),
-        h('div', { className: 'flex flex-wrap gap-1.5 text-xs' },
+      // View Switcher: Visualização em Lista | Calendário Individual Mensal
+      h('div', { className: 'flex flex-wrap items-center justify-between gap-3' },
+        h('div', { className: 'inline-flex items-center bg-slate-200/80 p-1 rounded-xl gap-1' },
+          h('button', {
+            type: 'button',
+            onClick: () => setViewMode('LIST'),
+            className: `px-4 py-2 rounded-lg text-xs font-extrabold transition ${viewMode === 'LIST' ? 'bg-indigo-600 text-white shadow' : 'text-slate-700 hover:bg-white'}`
+          }, 'Visualização em Lista'),
+          h('button', {
+            type: 'button',
+            onClick: () => setViewMode('CALENDAR'),
+            className: `px-4 py-2 rounded-lg text-xs font-extrabold transition ${viewMode === 'CALENDAR' ? 'bg-indigo-600 text-white shadow' : 'text-slate-700 hover:bg-white'}`
+          }, 'Calendário Mensal Individual')
+        ),
+        viewMode === 'LIST' && h('div', { className: 'flex flex-wrap gap-1.5 text-xs' },
           [
             { id: 'ALL', label: 'Todas' },
             { id: 'PENDENTE', label: `Pendentes (${pendingList.length})` },
             { id: 'CONFIRMADO', label: 'Confirmadas' },
-            { id: 'RECUSADO', label: 'Recusadas' },
+            { id: 'RECUSADO', label: 'Não comparecerá' },
             { id: 'SUBSTITUICAO_SOLICITADA', label: 'Subst. Solicitada' }
           ].map(f =>
             h('button', {
@@ -10091,68 +10946,105 @@ Error generating stack: `+a.message+`
         )
       ),
 
-      // Upcoming Cards with Large Touch-Friendly Buttons
-      filteredUpcoming.length === 0
-        ? h('div', { className: 'bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500' },
-            'Nenhuma escala futura encontrada para este filtro.'
+      // INDIVIDUAL MONTHLY CALENDAR (ONLY OWN DATES — ZERO OTHER COROINHAS!)
+      viewMode === 'CALENDAR' && h('div', { className: 'bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden' },
+        h('div', { className: 'px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2' },
+          h('button', { type: 'button', onClick: () => changeCalMonth(-1), className: 'px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700' }, '← Anterior'),
+          h('div', { className: 'text-sm font-extrabold text-slate-900' }, `Meu Calendário — ${MONTHS[calMonth - 1]} de ${calYear}`),
+          h('button', { type: 'button', onClick: () => changeCalMonth(1), className: 'px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700' }, 'Próximo →')
+        ),
+        h('div', { className: 'p-3 overflow-x-auto' },
+          h('div', { className: 'min-w-[540px]' },
+            h('div', { className: 'grid grid-cols-7 gap-1.5 mb-1.5' },
+              DAY_SHORT.map(d => h('div', { key: d, className: 'text-center text-[11px] font-extrabold uppercase py-1 rounded-lg bg-slate-100 text-slate-600' }, d))
+            ),
+            h('div', { className: 'grid grid-cols-7 gap-1.5' },
+              calCells.map((day, idx) => {
+                if (!day) return h('div', { key: `e-${idx}`, className: 'min-h-[82px] rounded-xl bg-slate-50/40 border border-slate-100' });
+                const iso = ENG.formatISO(calYear, calMonth, day);
+                const ownDaySlots = calSlotsByDate.get(iso) || [];
+                const isToday = iso === todayIso;
+                return h('div', {
+                  key: iso,
+                  className: `min-h-[86px] p-2 rounded-xl border text-left space-y-1 ${
+                    ownDaySlots.length > 0 ? 'border-indigo-400 bg-indigo-50/60' :
+                    isToday ? 'border-amber-400 bg-amber-50/40' : 'border-slate-100 bg-white'
+                  }`
+                },
+                  h('span', { className: `text-xs font-extrabold px-1.5 py-0.5 rounded-md inline-block ${isToday ? 'bg-indigo-600 text-white' : 'text-slate-700'}` }, isToday ? `${day} • Hoje` : day),
+                  ownDaySlots.map(sl => {
+                    const stM = STATUS_META[sl.attendance_status || 'PENDENTE'] || STATUS_META.PENDENTE;
+                    return h('div', { key: sl.id, className: `p-1.5 rounded-lg border text-[10px] font-bold ${stM.cls}` },
+                      h('div', { className: 'truncate' }, `${sl.raw_time || sl.time} • ${sl.community_name}`),
+                      h('div', { className: 'truncate opacity-85 font-semibold' }, sl.function_label || sl.role_name)
+                    );
+                  })
+                );
+              })
+            )
           )
-        : h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4' },
-            filteredUpcoming.map(sl => {
-              const stMeta = STATUS_META[sl.attendance_status || 'PENDENTE'] || STATUS_META.PENDENTE;
-              const isPend = sl.attendance_status === 'PENDENTE';
-              const busy = busyId === sl.id;
-              return h('div', {
-                key: sl.id,
-                className: `bg-white rounded-2xl border p-4 shadow-sm space-y-3 transition ${
-                  isPend ? 'border-amber-400 ring-2 ring-amber-200' : 'border-slate-200'
-                }`
-              },
-                h('div', { className: 'flex items-start justify-between gap-2' },
-                  h('div', null,
-                    h('div', { className: 'flex items-center gap-2 flex-wrap' },
-                      h('span', { className: `px-2.5 py-0.5 rounded-lg text-xs font-extrabold ${sl.is_today ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-800'}` },
-                        `${fmtDate(sl.date)}${sl.is_today ? ' • HOJE' : ''}`
-                      ),
-                      h('span', { className: 'text-xs font-extrabold text-indigo-700' }, sl.raw_time || sl.time),
-                      h('span', { className: 'text-xs font-semibold text-slate-500' }, sl.community_name)
-                    ),
-                    h('h4', { className: 'font-extrabold text-slate-900 text-sm mt-1.5' }, sl.celebration_title),
-                    h('p', { className: 'text-xs text-slate-600 mt-0.5' }, `Função: ${sl.function_label || sl.role_name}`)
-                  ),
-                  h('span', { className: `px-2.5 py-1 rounded-full border text-[11px] font-extrabold shrink-0 ${stMeta.cls}` }, stMeta.label)
-                ),
-                sl.decline_reason && h('div', { className: 'text-xs text-rose-800 bg-rose-50 px-3 py-1.5 rounded-xl border border-rose-200' }, `Motivo: ${sl.decline_reason}`),
-                // Action Buttons (large touch targets)
-                h('div', { className: 'flex flex-wrap gap-2 pt-2 border-t border-slate-100' },
-                  sl.attendance_status !== 'CONFIRMADO' && sl.attendance_status !== 'SUBSTITUICAO_APROVADA' && h('button', {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: () => handleConfirm(sl),
-                    className: 'flex-1 min-w-[120px] py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow transition'
-                  }, '✓ Confirmar Presença'),
-                  sl.attendance_status !== 'RECUSADO' && sl.attendance_status !== 'SUBSTITUICAO_APROVADA' && h('button', {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: () => handleDecline(sl),
-                    className: 'py-2.5 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-xs transition'
-                  }, '✕ Recusar'),
-                  sl.attendance_status !== 'SUBSTITUICAO_SOLICITADA' && sl.attendance_status !== 'SUBSTITUICAO_APROVADA' && h('button', {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: () => handleRequestSwap(sl),
-                    className: 'py-2.5 px-3 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 font-bold text-xs transition'
-                  }, '⇄ Substituição'),
-                  h('button', {
-                    type: 'button',
-                    onClick: () => onJumpToMonthDate && onJumpToMonthDate(sl.schedule_month, sl.schedule_year, sl.date),
-                    className: 'py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition'
-                  }, 'Ver no mês')
-                )
-              );
-            })
-          ),
+        )
+      ),
 
-      // Participation History Section
+      // LIST VIEW: Upcoming Individual Cards with the 3 Exact Buttons
+      viewMode === 'LIST' && (
+        filteredUpcoming.length === 0
+          ? h('div', { className: 'bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500' },
+              'Nenhuma celebração futura encontrada para este filtro.'
+            )
+          : h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4' },
+              filteredUpcoming.map(sl => {
+                const stMeta = STATUS_META[sl.attendance_status || 'PENDENTE'] || STATUS_META.PENDENTE;
+                const isPend = sl.attendance_status === 'PENDENTE';
+                const busy = busyId === sl.id;
+                return h('div', {
+                  key: sl.id,
+                  className: `bg-white rounded-2xl border p-4 shadow-sm space-y-3 transition ${
+                    isPend ? 'border-amber-400 ring-2 ring-amber-200' : 'border-slate-200'
+                  }`
+                },
+                  h('div', { className: 'flex items-start justify-between gap-2' },
+                    h('div', null,
+                      h('div', { className: 'flex items-center gap-2 flex-wrap' },
+                        h('span', { className: `px-2.5 py-0.5 rounded-lg text-xs font-extrabold ${sl.is_today ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-800'}` },
+                          `${fmtDate(sl.date)}${sl.is_today ? ' • HOJE' : ''}`
+                        ),
+                        h('span', { className: 'text-xs font-extrabold text-indigo-700' }, sl.raw_time || sl.time),
+                        h('span', { className: 'text-xs font-semibold text-slate-600' }, sl.parish_name || sl.community_name)
+                      ),
+                      h('h4', { className: 'font-extrabold text-slate-900 text-sm mt-1.5' }, sl.celebration_title),
+                      h('p', { className: 'text-xs text-slate-700 font-semibold mt-0.5' }, `Função: ${sl.function_label || sl.role_name}`)
+                    ),
+                    h('span', { className: `px-2.5 py-1 rounded-full border text-[11px] font-extrabold shrink-0 ${stMeta.cls}` }, stMeta.label)
+                  ),
+                  sl.decline_reason && h('div', { className: 'text-xs text-rose-800 bg-rose-50 px-3 py-1.5 rounded-xl border border-rose-200' }, `Motivo informado: ${sl.decline_reason}`),
+                  // Section 5: The 3 exact action buttons (no choosing another participant!)
+                  h('div', { className: 'grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-100' },
+                    h('button', {
+                      type: 'button',
+                      disabled: busy || sl.attendance_status === 'CONFIRMADO' || sl.attendance_status === 'SUBSTITUICAO_APROVADA',
+                      onClick: () => handleConfirm(sl),
+                      className: 'py-2.5 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-500 text-white font-extrabold text-[11px] shadow transition'
+                    }, '✓ CONFIRMAR PRESENÇA'),
+                    h('button', {
+                      type: 'button',
+                      disabled: busy || sl.attendance_status === 'RECUSADO' || sl.attendance_status === 'SUBSTITUICAO_APROVADA',
+                      onClick: () => handleDecline(sl),
+                      className: 'py-2.5 px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-800 border border-rose-200 font-extrabold text-[11px] transition'
+                    }, '✕ NÃO PODEREI COMPARECER'),
+                    h('button', {
+                      type: 'button',
+                      disabled: busy || sl.attendance_status === 'SUBSTITUICAO_SOLICITADA' || sl.attendance_status === 'SUBSTITUICAO_APROVADA',
+                      onClick: () => handleRequestSwap(sl),
+                      className: 'py-2.5 px-2.5 rounded-xl bg-purple-50 hover:bg-purple-100 disabled:opacity-50 text-purple-900 border border-purple-200 font-extrabold text-[11px] transition'
+                    }, '⇄ SOLICITAR SUBSTITUIÇÃO')
+                  )
+                );
+              })
+            )
+      ),
+
+      // Individual Participation History
       h('div', { className: 'bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden' },
         h('button', {
           type: 'button',
@@ -10160,20 +11052,20 @@ Error generating stack: `+a.message+`
           className: 'w-full px-5 py-3.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-left transition'
         },
           h('div', null,
-            h('span', { className: 'font-extrabold text-sm text-slate-900' }, `Histórico de Participação (${history.length} celebrações anteriores)`),
-            h('p', { className: 'text-xs text-slate-500' }, `Taxa de confirmação/presença: ${stats.confirmationRate}%`)
+            h('span', { className: 'font-extrabold text-sm text-slate-900' }, `Meu Histórico de Participações (${history.length})`),
+            h('p', { className: 'text-xs text-slate-500' }, `Total de escalas registradas: ${stats.total} • Confirmação: ${stats.confirmationRate}%`)
           ),
           h('span', { className: 'text-xs font-bold text-indigo-600' }, showHistory ? 'Ocultar ▲' : 'Expandir ▼')
         ),
         showHistory && h('div', { className: 'divide-y divide-slate-100 max-h-96 overflow-y-auto' },
           history.length === 0
-            ? h('p', { className: 'p-6 text-center text-xs text-slate-500' }, 'Ainda não há histórico anterior registrado neste aparelho.')
+            ? h('p', { className: 'p-6 text-center text-xs text-slate-500' }, 'Ainda não há participações anteriores registradas.')
             : history.map(sl => {
                 const stMeta = STATUS_META[sl.attendance_status || 'PENDENTE'] || STATUS_META.PENDENTE;
                 return h('div', { key: sl.id, className: 'px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs' },
                   h('div', null,
                     h('span', { className: 'font-bold text-slate-900' }, `${fmtDate(sl.date)} (${sl.raw_time || sl.time}) — ${sl.celebration_title}`),
-                    h('div', { className: 'text-[11px] text-slate-500' }, `${sl.community_name} • ${sl.function_label || sl.role_name}`)
+                    h('div', { className: 'text-[11px] text-slate-500' }, `${sl.parish_name || sl.community_name} • ${sl.function_label || sl.role_name}`)
                   ),
                   h('span', { className: `px-2 py-0.5 rounded-full border text-[10px] font-bold ${stMeta.cls}` }, stMeta.label)
                 );
@@ -10282,9 +11174,16 @@ Error generating stack: `+a.message+`
         setSecurity(data.security || { requireAdminPin: false });
         if (data.storageInfo) setStorageInfo(data.storageInfo);
         if (data.syncInfo) setSyncState(data.syncInfo);
-        if (data.session) setSession(data.session);
+        if (data.session) {
+          setSession(data.session);
+          if (data.session.profile === 'COROINHA') setActiveTab('MY_SCHEDULE');
+        }
       } catch (err) {
-        showToast('error', `Erro ao carregar dados: ${err.message}`);
+        if (String(err.message || '').includes('Autenticação necessária')) {
+          setSession({ authenticated: false, profile: 'GUEST', userId: null, username: '', acolyteId: null, acolyteUid: '', actorName: '' });
+        } else {
+          showToast('error', `Erro ao carregar dados: ${err.message}`);
+        }
       } finally {
         setLoading(false);
       }
@@ -10306,41 +11205,36 @@ Error generating stack: `+a.message+`
       };
     }, [selectedMonth, selectedYear, showToast, loadData]);
 
-    // Parse URL params on initial load (?coroinha=token&mes=M&ano=Y)
+    // Secure Auth Boot (NEVER allows URL ?coroinha=token or ?acolyteId= to bypass individual authentication!)
     R.useEffect(() => {
-      try {
-        const sp = new URLSearchParams(window.location.search);
-        const mesP = Number(sp.get('mes'));
-        const anoP = Number(sp.get('ano'));
-        const tabP = sp.get('tab');
-        const token = sp.get('coroinha');
-        const initM = (mesP >= 1 && mesP <= 12) ? mesP : selectedMonth;
-        const initY = (anoP >= 2000 && anoP <= 2100) ? anoP : selectedYear;
-        if (mesP >= 1 && mesP <= 12) setSelectedMonth(initM);
-        if (anoP >= 2000 && anoP <= 2100) setSelectedYear(initY);
-        if (tabP && ['OVERVIEW', 'MY_SCHEDULE', 'STAGE1', 'STAGE2', 'STAGE3_4', 'STAGE5', 'MANUAL'].includes(tabP)) {
-          setActiveTab(tabP);
-        }
-        loadData(initM, initY).then(() => {
-          if (token) {
-            apiRequest(`/api/bootstrap?month=${initM}&year=${initY}`).then(d => {
-              const found = (d.acolytes || []).find(a => a.share_token === token);
-              if (found) {
-                apiRequest('/api/auth/switch', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ profile: 'COROINHA', acolyteId: found.id })
-                }).then(() => {
-                  setActiveTab('STAGE2');
-                  loadData(initM, initY);
-                });
-              }
-            });
+      (async () => {
+        try {
+          const sp = new URLSearchParams(window.location.search);
+          const mesP = Number(sp.get('mes'));
+          const anoP = Number(sp.get('ano'));
+          const tabP = sp.get('tab');
+          const initM = (mesP >= 1 && mesP <= 12) ? mesP : selectedMonth;
+          const initY = (anoP >= 2000 && anoP <= 2100) ? anoP : selectedYear;
+          if (mesP >= 1 && mesP <= 12) setSelectedMonth(initM);
+          if (anoP >= 2000 && anoP <= 2100) setSelectedYear(initY);
+
+          const me = await apiRequest('/api/auth/me');
+          if (!me || !me.authenticated || !me.session || !me.session.authenticated) {
+            setSession({ authenticated: false, profile: 'GUEST', userId: null, username: '', acolyteId: null, acolyteUid: '', actorName: '' });
+            setLoading(false);
+            return;
           }
-        });
-      } catch (e) {
-        loadData(selectedMonth, selectedYear);
-      }
+          setSession(me.session);
+          if (me.session.profile === 'COROINHA') {
+            setActiveTab('MY_SCHEDULE');
+          } else if (tabP && ['OVERVIEW', 'MY_SCHEDULE', 'STAGE1', 'STAGE2', 'STAGE3_4', 'STAGE5', 'MANUAL'].includes(tabP)) {
+            setActiveTab(tabP);
+          }
+          await loadData(initM, initY);
+        } catch (e) {
+          setLoading(false);
+        }
+      })();
     }, []);
 
     const changeMonthYear = R.useCallback((m, y) => {
@@ -10519,10 +11413,9 @@ Error generating stack: `+a.message+`
           setTimeout(() => window.location.reload(), 600);
           return;
         }
-        if (res && res.session) setSession(res.session);
+        setSession((res && res.session) || { authenticated: false, profile: 'GUEST', userId: null, username: '', acolyteId: null, acolyteUid: '', actorName: '' });
         setActiveTab('OVERVIEW');
         showToast('success', (res && res.message) || 'Sessão encerrada com segurança.');
-        await loadData(selectedMonth, selectedYear);
       } catch (err) {
         showToast('error', err.message);
       }
@@ -10623,7 +11516,49 @@ Error generating stack: `+a.message+`
       return (activeSchedule.slots || []).filter(s => s.acolyte_id === selectedAcolyteId);
     }, [userProfile, activeSchedule, selectedAcolyteId]);
 
+    const handleLoggedIn = async (nextSession) => {
+      setSession(nextSession);
+      setActiveTab(nextSession.profile === 'COROINHA' ? 'MY_SCHEDULE' : 'OVERVIEW');
+      setLoading(true);
+      await loadData(selectedMonth, selectedYear);
+    };
+
     const canSendNotif = hasPerm(userProfile, permissions, 'canSendNotifications');
+
+    // UNAUTHENTICATED GATE: Show Individual Login Screen (ZERO user/schedule data exposed!)
+    if (!loading && (!session || !session.authenticated)) {
+      return h(F, null,
+        h('div', { className: 'fixed bottom-4 right-4 z-[60] space-y-2 max-w-sm w-full pointer-events-none px-4 sm:px-0 no-print' },
+          toasts.map(t =>
+            h('div', {
+              key: t.id,
+              className: `pointer-events-auto p-3.5 rounded-2xl shadow-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
+                t.type === 'success' ? 'bg-emerald-600 text-white border-emerald-500' :
+                t.type === 'error' ? 'bg-rose-600 text-white border-rose-500' :
+                t.type === 'warning' ? 'bg-amber-400 text-slate-950 border-amber-300' :
+                'bg-indigo-600 text-white border-indigo-500'
+              }`
+            },
+              h('span', null, t.message),
+              h('button', { onClick: () => setToasts(prev => prev.filter(x => x.id !== t.id)), className: 'opacity-80 hover:opacity-100 font-extrabold px-1' }, '×')
+            )
+          )
+        ),
+        h(LoginScreen, { onLoggedIn: handleLoggedIn, pwaState, onInstallApp: handleInstallApp, showToast }),
+        installGuideOpen && h('div', { className: 'fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4' },
+          h('div', { className: 'bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 text-xs' },
+            h('div', { className: 'flex items-center justify-between pb-2 border-b border-slate-100' },
+              h('h3', { className: 'text-base font-bold text-slate-900 flex items-center gap-2' }, h(IcInstall, { className: 'w-4 h-4 text-indigo-600' }), 'Instalar Coroinhas DMD no Celular'),
+              h('button', { onClick: () => setInstallGuideOpen(false), className: 'p-1 text-slate-400 hover:text-slate-600' }, h(mn, { className: 'w-5 h-5' }))
+            ),
+            h('p', { className: 'text-slate-600' }, 'No Android (Chrome): menu ⋮ → "Instalar aplicativo". No iPhone (Safari): Compartilhar → "Adicionar à Tela de Início".'),
+            h('div', { className: 'flex justify-end' },
+              h('button', { type: 'button', onClick: () => setInstallGuideOpen(false), className: 'px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold' }, 'Entendi')
+            )
+          )
+        )
+      );
+    }
 
     return h('div', { className: 'min-h-screen flex flex-col bg-slate-50 text-slate-900' },
       // TOAST CONTAINER
@@ -10702,24 +11637,22 @@ Error generating stack: `+a.message+`
               className: 'px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow transition',
               title: 'Instalar Coroinhas DMD no celular ou computador'
             }, h(IcInstall, { className: 'w-3.5 h-3.5' }), 'Instalar App'),
-            // Profile switcher
-            h('div', { className: 'flex items-center bg-slate-900 rounded-xl p-1 border border-slate-800 text-xs' },
+            // Profile switcher (ADMIN ONLY — strictly hidden for COROINHA!)
+            userProfile === 'ADMINISTRADOR' && h('div', { className: 'flex items-center bg-slate-900 rounded-xl p-1 border border-slate-800 text-xs' },
               h('span', { className: 'px-2 text-slate-400 font-semibold hidden md:inline-flex items-center gap-1' },
                 h(Of, { className: 'w-3.5 h-3.5 text-indigo-400' }), 'Perfil:'
               ),
-              ['ADMINISTRADOR', 'COORDENADOR', 'COROINHA'].map(prof =>
+              ['ADMINISTRADOR', 'COORDENADOR'].map(prof =>
                 h('button', {
                   key: prof, onClick: () => switchProfile(prof),
                   className: `px-2.5 py-1 rounded-lg font-bold transition ${userProfile === prof ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'}`
-                }, prof === 'ADMINISTRADOR' ? 'Admin' : prof === 'COORDENADOR' ? 'Coordenador' : 'Coroinha')
+                }, prof === 'ADMINISTRADOR' ? 'Admin' : 'Coordenador')
               )
             ),
-            userProfile === 'COROINHA' && h('select', {
-              value: selectedAcolyteId,
-              onChange: e => switchProfile('COROINHA', Number(e.target.value)),
-              className: 'px-2.5 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-extrabold max-w-[180px]',
-              title: 'Selecionar qual coroinha está acessando'
-            }, acolytes.map(a => h('option', { key: a.id, value: a.id }, `👤 ${a.full_name}`))),
+            userProfile === 'COROINHA' && h('span', {
+              className: 'px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-extrabold max-w-[220px] truncate',
+              title: `Acesso individual autenticado (${session.acolyteUid || ''})`
+            }, `👤 ${session.actorName}`),
 
             // Notifications dropdown
             h('div', { className: 'relative' },
@@ -10821,8 +11754,8 @@ Error generating stack: `+a.message+`
           )
         ),
 
-        // GLOBAL SMART CALENDAR BAR + NAV TABS
-        h('div', { className: 'bg-slate-900/95 border-t border-slate-800' },
+        // GLOBAL SMART CALENDAR BAR + NAV TABS (HIDDEN FOR COROINHA — LOCKED TO MINHAS ESCALAS!)
+        !isCoroinha && h('div', { className: 'bg-slate-900/95 border-t border-slate-800' },
           h('div', { className: 'max-w-7xl mx-auto px-4 sm:px-6 py-2 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5' },
             // Navigation Tabs
             h('div', { className: 'flex items-center gap-1.5 overflow-x-auto pb-0.5' },
@@ -10897,6 +11830,13 @@ Error generating stack: `+a.message+`
       h('main', { className: 'flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6' },
         loading
           ? h('div', { className: 'py-20 text-center text-slate-500 font-semibold' }, 'Carregando banco de dados local e calendário inteligente...')
+          : isCoroinha
+            ? h(MyScheduleStage, {
+                acolytes, userProfile, selectedAcolyteId, notifications,
+                onMarkNotifRead: markNotificationsRead,
+                onGlobalRefresh: () => loadData(selectedMonth, selectedYear),
+                showToast
+              })
           : activeTab === 'OVERVIEW'
             ? h('div', { className: 'space-y-8' },
                 // HERO OVERVIEW
@@ -11066,6 +12006,12 @@ Error generating stack: `+a.message+`
                   )
                 ),
 
+                // COORDINATOR CONFIRMATIONS DASHBOARD (SECTION 6)
+                !isCoroinha && h(CoordinatorConfirmationsPanel, {
+                  selectedMonth, selectedYear, acolytes,
+                  onRefreshTrigger: activeSchedule && activeSchedule.updated_at
+                }),
+
                 // INTERACTIVE MONTHLY CALENDAR
                 h(MonthlyCalendarView, {
                   year: selectedYear, month: selectedMonth, activeSchedule, plannedOccurrences, liturgicalDates, activeConflicts, celebrations,
@@ -11152,17 +12098,23 @@ Error generating stack: `+a.message+`
                     onGoToNextStage: () => setActiveTab('STAGE3_4'), showToast
                   })
                 : activeTab === 'STAGE3_4'
-                  ? h(Stage34Schedule, {
-                      parishes, celebrations, roles, acolytes, schedules, activeSchedule, activeConflicts, plannedOccurrences, liturgicalDates,
-                      excelWorkbook, selectedMonth, selectedYear, userProfile, permissions, selectedAcolyteId,
-                      initialDateFilter: jumpDateFilter, onChangeMonthYear: changeMonthYear,
-                      onRefresh: () => loadData(selectedMonth, selectedYear),
-                      onGoToNextStage: () => setActiveTab('STAGE5'),
-                      onOpenExcelImport: () => setExcelImportOpen(true),
-                      onOpenRawWorkbook: () => setRawWorkbookOpen(true),
-                      onOpenCoroinhaLookup: (q = '') => { setCoroinhaLookupQuery(q || ''); setCoroinhaLookupOpen(true); },
-                      showToast
-                    })
+                  ? h('div', { className: 'space-y-6' },
+                      h(CoordinatorConfirmationsPanel, {
+                        selectedMonth, selectedYear, acolytes,
+                        onRefreshTrigger: activeSchedule && activeSchedule.updated_at
+                      }),
+                      h(Stage34Schedule, {
+                        parishes, celebrations, roles, acolytes, schedules, activeSchedule, activeConflicts, plannedOccurrences, liturgicalDates,
+                        excelWorkbook, selectedMonth, selectedYear, userProfile, permissions, selectedAcolyteId,
+                        initialDateFilter: jumpDateFilter, onChangeMonthYear: changeMonthYear,
+                        onRefresh: () => loadData(selectedMonth, selectedYear),
+                        onGoToNextStage: () => setActiveTab('STAGE5'),
+                        onOpenExcelImport: () => setExcelImportOpen(true),
+                        onOpenRawWorkbook: () => setRawWorkbookOpen(true),
+                        onOpenCoroinhaLookup: (q = '') => { setCoroinhaLookupQuery(q || ''); setCoroinhaLookupOpen(true); },
+                        showToast
+                      })
+                    )
                   : activeTab === 'STAGE5'
                     ? h(Stage5Reports, {
                         parishes, celebrations, acolytes, activeSchedule, swapRequests, auditLogs,
@@ -11171,7 +12123,7 @@ Error generating stack: `+a.message+`
                       })
                     : activeTab === 'USERS'
                       ? h(UsersPermissionsStage, {
-                          users, permissions, security, parishes, userProfile,
+                          users, acolytes, permissions, security, parishes, userProfile,
                           onRefresh: () => loadData(selectedMonth, selectedYear),
                           onResetDemo: handleResetDemo, showToast
                         })

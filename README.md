@@ -25,6 +25,17 @@ Aplicativo web instalável (PWA) de gerenciamento de escalas mensais, calendári
    - Visualizações **Mensal**, **Semanal** e **Lista**, destaque para **Hoje**, nomes dos coroinhas visíveis diretamente nos cards (sem precisar abrir cada missa), vagas disponíveis e filtros por coroinha, mês e paróquia/local.
    - Aba **Minha Escala** com próximas celebrações, destaque de pendências, histórico de participação, lembretes locais (Web Notifications API) e botões grandes para celular.
    - Fluxo completo de 5 estados: **Pendente de confirmação**, **Confirmado**, **Recusado**, **Substituição solicitada** e **Substituição aprovada**.
+4. **Acesso Individual com Privacidade Total (`MINHAS ESCALAS`):**
+   - Autenticação individual por **usuário + senha (SHA-256)** vinculada ao **ID interno exclusivo** de cada coroinha (`DMD-AC-xxxx`), nunca apenas pelo nome.
+   - Isolamento estrito na camada de dados e na interface: coroinhas acessam exclusivamente **MINHAS ESCALAS** (Lista + Calendário Individual Mensal + Histórico + 3 ações: **CONFIRMAR PRESENÇA**, **NÃO PODEREI COMPARECER**, **SOLICITAR SUBSTITUIÇÃO** sem escolher outro participante), bloqueando `403` para escalas gerais, buscas, troca de perfil ou adulteração de URL.
+   - Cofre offline isolado no IndexedDB (`coroinha_vault`) contendo somente os dados do usuário autenticado.
+   - Notificações individuais ao publicar nova escala (enviadas apenas aos coroinhas efetivamente escalados).
+   - **Painel da Coordenação** com indicadores de escalados, confirmações recebidas, pendentes, solicitações de substituição e indisponibilidades (filtros por mês, celebração e coroinha) + gestão de senhas/acessos individuais na aba **Usuários**.
+
+### Credenciais Iniciais (Redefiníveis em Usuários)
+- **Administrador:** `admin` / `admin2026`
+- **Coordenadores:** `coord.geisel` / `coord2026` e `coord.bessa` / `coord2026`
+- **Contas individuais de teste (Coroinhas):** `coroinha.a` / `dmd1234` e `coroinha.b` / `dmd5678`
 
 ---
 

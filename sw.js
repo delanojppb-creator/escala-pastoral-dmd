@@ -5,7 +5,7 @@
  * Os dados do usuário ficam no IndexedDB (CoroinhasDMD_DB) e NUNCA são apagados
  * quando o Service Worker ou a versão do aplicativo é atualizada.
  * ============================================================================ */
-const SW_VERSION = '1.2.0';
+const SW_VERSION = '1.3.0';
 const CACHE_NAME = `coroinhas-dmd-shell-v${SW_VERSION}`;
 
 const CORE_ASSETS = [
